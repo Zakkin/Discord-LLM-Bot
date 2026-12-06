@@ -46,6 +46,11 @@ from front.discord.reply.candidate_compare import (
     build_candidate_compare_detail,
     run_reply_candidate_compare,
 )
+from front.discord.reply.reply_denial_guard import (
+    DEFAULT_DENIAL_REPLY_GUARD_ENABLED,
+    DENIAL_GUARD_TARGET_PATHS,
+    apply_denial_reply_guard,
+)
 from front.discord.reply import semantic_guard as _semantic_guard_mod
 from front.discord.reply.semantic_guard import (
     SEMANTIC_INSPECTION_SCHEMA,
@@ -57,6 +62,7 @@ from front.discord.reply.semantic_guard import (
 )
 from front.discord.reply.classifier import decide_reply_mode, is_stale_reply
 from front.discord.reply.feedback_mining import record_bot_sent_message
+from front.discord.reply.harness_runtime import capture_discord_replay_case, register_discord_overlay_hook
 import harness.agent.prompt_parser as _prompt_parser_mod
 from harness.agent.prompt_parser import looks_like_character_deviation
 from harness.agent.prompt_parser.parser.reply_helpers import _format_reply
@@ -790,6 +796,8 @@ async def _record_gate_incident(
     user_text: str,
     channel_id: int | str | None,
     guild_id: int | None = None,
+    context_lines: Sequence[str] | None = None,
+    runtime: Any = None,
 ) -> None:
     """送信ゲートの事故系結果を横断台帳 bot_activities (kind=gate_incident) へ記録する（§147, fail-open）。"""
     try:
@@ -829,6 +837,11 @@ async def _record_gate_incident(
             detail_payload["action"],
             ",".join(flags_list),
         )
+        await capture_discord_replay_case(
+            store=store, label="negative", source_kind="gate_incident",
+            user_text=user_text, bot_reply=draft,
+            context_lines=context_lines, outcome_detail=detail_payload, runtime=runtime,
+        )
     except Exception as e:
         log.debug("failed to record gate incident (%s/%s): %s", path, action, e)
 
@@ -842,6 +855,8 @@ async def _record_gate_pass(
     user_text: str,
     channel_id: int | str | None,
     guild_id: int | None = None,
+    context_lines: Sequence[str] | None = None,
+    runtime: Any = None,
 ) -> None:
     """意味検査が実行され通過した候補を対照群として bot_activities (kind=gate_pass) へ記録する（§150, fail-open）。"""
     try:
@@ -879,6 +894,11 @@ async def _record_gate_pass(
             "[SEND_GATE] inspected pass recorded: path=%s risk_flags=%s",
             detail_payload["path"],
             ",".join(risk_flags_list),
+        )
+        await capture_discord_replay_case(
+            store=store, label="positive", source_kind="gate_pass",
+            user_text=user_text, bot_reply=draft,
+            context_lines=context_lines, outcome_detail=detail_payload, runtime=runtime,
         )
     except Exception as e:
         log.debug("failed to record gate pass (%s): %s", path, e)
@@ -1088,6 +1108,8 @@ async def run_semantic_send_gate(
         or getattr(runtime, "guild_id", None)
     )
 
+    ctx_lines_list: list[str] = list(context_lines) if context_lines else []
+
     async def _record_incident(action_name: str) -> None:
         await _record_gate_incident(
             owner=owner,
@@ -1098,6 +1120,8 @@ async def run_semantic_send_gate(
             user_text=user_text,
             channel_id=resolved_incident_channel_id,
             guild_id=resolved_incident_guild_id,
+            context_lines=ctx_lines_list,
+            runtime=runtime,
         )
 
     async def _record_pass() -> None:
@@ -1109,10 +1133,11 @@ async def run_semantic_send_gate(
             user_text=user_text,
             channel_id=resolved_incident_channel_id,
             guild_id=resolved_incident_guild_id,
+            context_lines=ctx_lines_list,
+            runtime=runtime,
         )
 
     try:
-        ctx_lines_list = list(context_lines) if context_lines else []
         resolved_identity = bot_identity
         if resolved_identity is None and (owner is not None or message is not None):
             with contextlib.suppress(Exception):
@@ -1398,6 +1423,57 @@ async def run_semantic_send_gate(
             last_flags = flags
 
         if not violated:
+            if (
+                path in DENIAL_GUARD_TARGET_PATHS
+                and _gate_cfg_bool(
+                    "DENIAL_REPLY_GUARD_ENABLED",
+                    DEFAULT_DENIAL_REPLY_GUARD_ENABLED,
+                )
+            ):
+                denial_reply, denial_outcome = await apply_denial_reply_guard(
+                    reply=reply,
+                    user_text=user_text,
+                    intent_info=intent_info,
+                    context_lines=ctx_lines_list,
+                    budget_exceeded=_is_turn_budget_exceeded(),
+                    record_budget_skip_fn=_record_budget_skip,
+                    invoke_regenerate_fn=_invoke_regenerate_fn,
+                    regenerate_fn=regenerate_fn,
+                    is_unacceptable_retry_fn=_check_character_deviation,
+                )
+                if denial_outcome == "regenerated":
+                    log.info("[DENIAL_GUARD] outcome=regenerated path=%s", path)
+                    last_flags = ["denial_reply"]
+                    _log_send_gate(
+                        path=path,
+                        inspected=inspected_any,
+                        needs_check=needs_check_any,
+                        flags=last_flags,
+                        action="regenerated",
+                    )
+                    await _record_incident("regenerated")
+                    return denial_reply, "regenerated"
+                if denial_outcome == "skipped_budget":
+                    log.warning("[DENIAL_GUARD] outcome=skipped_budget path=%s", path)
+                    _log_send_gate(
+                        path=path,
+                        inspected=inspected_any,
+                        needs_check=needs_check_any,
+                        flags=("denial_reply",),
+                        action="passed" if needs_check else "gated_out",
+                        budget_exceeded=True,
+                    )
+                    return reply, ("passed" if needs_check else "gated_out")
+                if denial_outcome == "kept_original":
+                    log.info("[DENIAL_GUARD] outcome=kept_original path=%s", path)
+                    _log_send_gate(
+                        path=path,
+                        inspected=inspected_any,
+                        needs_check=needs_check_any,
+                        flags=("denial_reply",),
+                        action="passed" if needs_check else "gated_out",
+                    )
+                    return reply, ("passed" if needs_check else "gated_out")
             if not needs_check:
                 _log_send_gate(
                     path=path,
@@ -1656,6 +1732,7 @@ def _reply_shape_observer(context: Any) -> None:
 
 if _HOOKS_AVAILABLE:
     register_hook(REPLY_PRE_SEND, "reply_shape_observer", _reply_shape_observer, order=100)
+    register_discord_overlay_hook()
 
 
 

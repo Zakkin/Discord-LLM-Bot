@@ -28,6 +28,7 @@
    - 自己言及リコール環境設定（`RECALL_ENABLED`, `RECALL_UTTERANCE_LIMIT`, `RECALL_MAX_AGE_SEC`, `RECALL_REFERENCE_NOTE_MAX_CHARS` による言及内容リコール・取得上限・有効期限・言及根拠メモ最大文字数管理）。
    - 行動ログ（bot_activities: 自分の体験の台帳）環境設定（`ACTIVITY_LOG_ENABLED`, `ACTIVITY_LOG_RETENTION_DAYS`, `ACTIVITY_RECALL_MAX_ITEMS`, `ACTIVITY_SUMMARY_MAX_CHARS`, `ACTIVITY_TARGET_TEXT_MAX_CHARS` による全フロント共通行動ログの有効化・保持日数・想起件数・要約最大文字数・対象テキスト最大文字数管理）。
    - 記憶の出所（provenance）環境設定（`MEMORY_PROVENANCE_ENABLED`, `MEMORY_PROVENANCE_QUOTE_MAX_CHARS` による記憶の出所記録・注入・Bot単独事実昇格防止および引用抜粋長管理、既定 True / 120文字）。
+   - Harness² 自己改善環境設定（`HARNESS_OVERLAY_*`, `HARNESS_REPLAY_*`, `HARNESS_EVOLUTION_*`, `HARNESS_IMPROVER_MODEL`, `HARNESS_CANARY_*` による宣言的オーバーレイ・リプレイ収集・オフライン検証・カナリア評価およびコーチ役モデル独立指定の管理、適用モード既定 `"proposal"`）。
 2. **Ollama クライアント＆排他制御（`common/ollama/`）**:
    - `call_ollama_chat`, `call_ollama_json`, `call_ollama_caption`, `call_ollama_embeddings` の通信基盤。
    - `call_ollama_json` における切断サルベージ引数 `salvage_comment_on_truncation` の透過的中継と過渡状態フォールバック（下流未対応時の `TypeError` 吸収・再呼び出し）。

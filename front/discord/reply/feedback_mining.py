@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from front.discord.common.discord_helpers import resolve_reference_message
+from front.discord.reply.harness_runtime import capture_discord_replay_case
 from front.discord.utils import (
     author_id,
     channel_id,
@@ -98,6 +99,7 @@ _NEGATIVE_MARKERS: tuple[str, ...] = (
 )
 
 _PROXIMITY_TRIGGER_SIGNALS: frozenset[str] = frozenset({"correction", "incomprehension"})
+_REPLAY_NEGATIVE_SIGNALS: frozenset[str] = frozenset({"negative", "correction", "incomprehension"})
 _REPLY_REFERENCE_WORDS: tuple[str, ...] = ("返し", "返信", "回答", "答え", "発言", "反応")
 
 _ORIG_CFG = cfg
@@ -429,6 +431,25 @@ async def record_reply_feedback(
             target_ref_str,
             ",".join(signals_list),
         )
+        if clean_target_text:
+            replay_label = (
+                "negative"
+                if any(s in _REPLAY_NEGATIVE_SIGNALS for s in signals_list)
+                else ("positive" if signals_list and all(s == "positive" for s in signals_list) else "")
+            )
+            if replay_label:
+                try:
+                    await capture_discord_replay_case(
+                        store=store,
+                        label=replay_label,
+                        source_kind=FEEDBACK_ACTIVITY_KIND,
+                        user_text="",
+                        bot_reply=clean_target_text,
+                        outcome_detail={"signals": signals_list, "reaction": summary},
+                        persona=resolved_persona,
+                    )
+                except Exception as replay_exc:
+                    log.debug("[FEEDBACK] replay capture failed (fail-open): %r", replay_exc)
         return True
     except Exception as exc:
         log.warning("[FEEDBACK] failed to record reply_feedback: %r", exc)

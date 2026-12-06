@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import time
@@ -18,6 +19,8 @@ from lib.config_utils import (
     cfg_persona_namespace,
 )
 from lib.date_utils import is_in_quiet_window, now_jst
+from .harness_canary import maybe_run_harness_canary_check
+from .harness_evolution import maybe_run_harness_evolution
 from .lesson_extraction import maybe_run_lesson_extraction
 from .output_evaluation import maybe_run_output_evaluation
 from .reflection import safe_close_coroutine
@@ -94,6 +97,10 @@ class AgentLoopsMixin(_AgentLoopsBase):
             await maybe_run_output_evaluation(self)
             # §158: 第2段階 対照レッスンの抽出（lesson）。LESSON_EXTRACT_INTERVAL_SEC 経過時のみ実行・fail-open
             await maybe_run_lesson_extraction(self)
+            # Harness² カナリア評価・自動ロールバック・教訓ライフサイクル整理（決定的・fail-open）
+            await maybe_run_harness_canary_check(self)
+            # Harness² オフライン自己改善 Propose-Probe-Compose（HARNESS_EVOLUTION_INTERVAL_SEC 経過時・fail-open）
+            await maybe_run_harness_evolution(self)
             try:
                 persona_namespace = cfg_persona_namespace(custom_cfg=cfg)
                 await self.memory_store.decay_and_purge_memories(
@@ -110,6 +117,16 @@ class AgentLoopsMixin(_AgentLoopsBase):
                         persona=persona_namespace,
                         retention_days=retention_days,
                     )
+                # Harness² リプレイケースの定期パージ（HARNESS_REPLAY_RETENTION_DAYS 保持期限）
+                purge_replay_fn = getattr(self.memory_store, "purge_harness_replay_cases", None)
+                if callable(purge_replay_fn):
+                    replay_retention_days = max(cfg_int("HARNESS_REPLAY_RETENTION_DAYS", 30), 1)
+                    purge_replay_res = purge_replay_fn(
+                        persona=persona_namespace,
+                        retention_days=replay_retention_days,
+                    )
+                    if inspect.isawaitable(purge_replay_res):
+                        await purge_replay_res
                 if self._is_user_reply_busy():
                     log.info("reflection loop: user reply in progress after memory decay, skipping reflection LLM task")
                     continue

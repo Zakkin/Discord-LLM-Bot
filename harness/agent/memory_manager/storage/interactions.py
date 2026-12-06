@@ -247,6 +247,62 @@ class _MemoryInteractionsMixin(_MemoryMixinBase):
             """, (persona_str, cutoff_iso))
             return int(cur.rowcount or 0)
 
+    async def update_bot_activity_detail(self, activity_id: int, detail_patch: dict[str, Any]) -> bool:
+        """bot_activities.detail（JSON dict）をトップレベルで部分更新する。
+
+        上限値800は add_bot_activity と同じ値だが、add_bot_activity の800字切り捨てとは異なり、
+        切り捨てると JSON が途中で切れて解釈不能になるため、800字を超える場合は書き込まずに False を返す。
+        """
+        if isinstance(activity_id, bool):
+            return False
+        try:
+            row_id = int(activity_id)
+        except (TypeError, ValueError):
+            return False
+        if row_id <= 0:
+            return False
+        if not isinstance(detail_patch, dict):
+            return False
+
+        async with self._cursor(commit=True) as cur:
+            await cur.execute(
+                "SELECT detail FROM bot_activities WHERE id = ?",
+                (row_id,),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+
+            raw_detail = row["detail"]
+            if raw_detail is None:
+                current: dict[str, Any] = {}
+            else:
+                try:
+                    parsed = json_loads(str(raw_detail))
+                except Exception:
+                    return False
+                if not isinstance(parsed, dict):
+                    return False
+                current = parsed
+
+            merged = {**current, **detail_patch}
+            try:
+                serialized = json_dumps(merged)
+            except (TypeError, ValueError):
+                return False
+
+            # 上限値800は add_bot_activity と同じ値。
+            # add_bot_activity の800字切り捨てとは扱いが異なり、切り捨てると JSON が
+            # 途中で切れて解釈不能になるため、800字超過時は書き込まずに False を返す。
+            if len(serialized) > 800:
+                return False
+
+            await cur.execute(
+                "UPDATE bot_activities SET detail = ? WHERE id = ?",
+                (serialized, row_id),
+            )
+            return int(cur.rowcount or 0) == 1
+
     async def get_recent_bot_utterances_detailed(
         self,
         *,

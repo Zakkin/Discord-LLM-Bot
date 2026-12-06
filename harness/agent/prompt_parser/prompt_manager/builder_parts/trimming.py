@@ -9,6 +9,7 @@ from ..system_prompts import USER_REPLY_BASE_PARTS
 
 log = logging.getLogger("harness.agent.prompt_manager.builder")
 
+
 _PROTECTED_SECTION_HEADERS: tuple[str, ...] = (
     "【直前の誤りの訂正指示（最重要）】",
     "【否定済み主張の再主張禁止リスト】",
@@ -95,8 +96,6 @@ def _trim_user_prompt_parts_to_budget(
     parts: list[str],
     max_chars: int,
     protected_lines: Sequence[str] = (),
-    *,
-    user_reply_base_parts: Sequence[str] | None = None,
 ) -> list[str]:
     """ユーザープロンプト全体の文字数が上限を超える場合、優先度の低いセクションから段階的にトリミングする。
 
@@ -152,11 +151,13 @@ def _trim_user_prompt_parts_to_budget(
     if len(current_raw) <= max_chars:
         return trimmed_parts
 
-    # 2. 会話習慣プロファイルや関心事、出来事の記憶を削減
+    # 2. 会話習慣プロファイルや関心事、出来事の記憶、ハーネスオーバーレイ補助を削減
     _stage2_headers = (
         "【相手ごとの会話習慣プロファイル】",
         "【相手の関心事・興味】",
         "【関連する出来事の記憶】",
+        "【ハーネス補助方針】",
+        "【状況別スキル】",
     )
     new_parts = []
     skip_section = False
@@ -205,9 +206,8 @@ def _trim_user_prompt_parts_to_budget(
         return trimmed_parts
 
     # 3.5 システムプロンプトと重複する固定ルール文（USER_REPLY_BASE_PARTS）を1行に圧縮（会話履歴より先に削る）
-    effective_base_parts = USER_REPLY_BASE_PARTS if user_reply_base_parts is None else user_reply_base_parts
-    _base_keep = set(effective_base_parts[:2])
-    _base_set = set(effective_base_parts)
+    _base_keep = set(USER_REPLY_BASE_PARTS[:2])
+    _base_set = set(USER_REPLY_BASE_PARTS)
     _compact_note = (
         "※返答時の禁止事項・口調ルールはシステムプロンプトの【絶対厳守ルール】1〜28に従ってください"
         "（オウム返し・キメラ合成・メタ無知表明・第三者解説・自分宛てと誤認した困惑は厳禁）。"

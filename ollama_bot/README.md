@@ -176,8 +176,27 @@ Bot自身の過去発言や創作を客観的事実として誤昇格させる�
 | `MEMORY_PROVENANCE_ENABLED` | `true` | 記憶の出所（provenance）記録・注入およびBot単独発言の事実昇格防止の有効化フラグ |
 | `MEMORY_PROVENANCE_QUOTE_MAX_CHARS` | `120` | 記憶の根拠発言を引用・抜粋する際の最大文字数（文字） |
 
+### Harness² 型自己改善（宣言的オーバーレイ・オフライン検証・カナリア制御）設定
+宣言的オーバーレイの適用、リプレイ収集、オフラインでの Propose–Probe–Compose 検証、およびカナリア評価・自動ロールバックを制御する環境設定です。適用モードは既定の `"proposal"`（承認制）のほか、`"canary"` を指定することで自律切替が可能で、`HARNESS_IMPROVER_MODEL` によりコーチ役モデルを独立指定できます（未設定時はローカル `OLLAMA_MIDDLE_MODEL` → `OLLAMA_MODEL`、外部 API モデルも指定可）。
 
-
+| 環境変数名 | デフォルト値 | 説明 |
+| :--- | :--- | :--- |
+| `HARNESS_OVERLAY_ENABLED` | `true` | 宣言的オーバーレイの有効化フラグ |
+| `HARNESS_OVERLAY_CACHE_TTL_SEC` | `60` | オーバーレイ読み込みキャッシュのTTL（秒） |
+| `HARNESS_OVERLAY_MAX_PROMPT_CHARS` | `700` | プロンプトへ注入するオーバーレイ文面の最大文字数（文字） |
+| `HARNESS_REPLAY_CAPTURE_ENABLED` | `true` | 自己改善用リプレイケース収集の有効化フラグ |
+| `HARNESS_REPLAY_RETENTION_DAYS` | `30` | リプレイデータの保持期間（日） |
+| `HARNESS_EVOLUTION_ENABLED` | `true` | オフライン自己改善サイクルの有効化フラグ |
+| `HARNESS_EVOLUTION_APPLY_MODE` | `proposal` | 改善案の適用モード（`"proposal"`: 承認制 / `"canary"`: カナリア自律切替） |
+| `HARNESS_EVOLUTION_INTERVAL_SEC` | `86400` | 自己改善サイクルの実行間隔（秒、既定: 24時間） |
+| `HARNESS_EVOLUTION_MAX_NEG_CASES` | `6` | 改善検証に使用する失敗（ネガティブ）ケースの最大件数（件） |
+| `HARNESS_EVOLUTION_MAX_POS_CASES` | `4` | 回帰確認に使用する成功（ポジティブ）ケースの最大件数（件） |
+| `HARNESS_EVOLUTION_MIN_NEG_CASES` | `3` | 改善サイクル起動に必要な最小失敗ケース数（件） |
+| `HARNESS_IMPROVER_MODEL` | `""` | コーチ役モデルの独立指定（未設定時はローカル `OLLAMA_MIDDLE_MODEL` → `OLLAMA_MODEL`、外部 API モデルも指定可） |
+| `HARNESS_CANARY_MIN_SAMPLES` | `20` | カナリア昇格判定に必要な最小サンプル数（件） |
+| `HARNESS_CANARY_ROLLBACK_MIN_SAMPLES` | `10` | カナリア自動ロールバック判定の最小サンプル数（件） |
+| `HARNESS_CANARY_MAX_REGRESSION_RATE` | `0.10` | カナリアで許容する最大回帰率 |
+| `HARNESS_CANARY_MAX_HOURS` | `48.0` | カナリア評価の最大継続時間（時間） |
 
 ### メッセージ受信・返信トリガー仕様（画像付きメッセージ対応）
 - **画像付きメッセージ・画像単体メッセージの返信許可**:

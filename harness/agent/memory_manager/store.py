@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from .storage.base import _MemoryStoreBase
 from .storage.core_store import _MemoryCoreMixin
+from .storage.harness_evolution import _MemoryHarnessEvolutionMixin
 from .storage.interactions import _MemoryInteractionsMixin
 from .storage.learning import _MemoryLearningMixin
 from .storage.profiles import _MemoryProfilesMixin
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
 class MemoryStore(
     _MemoryCoreMixin,
+    _MemoryHarnessEvolutionMixin,
     _MemoryInteractionsMixin,
     _MemoryLearningMixin,
     _MemoryProfilesMixin,

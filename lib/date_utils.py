@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import time
 from datetime import datetime, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -80,4 +81,27 @@ def is_in_quiet_window(now: datetime, start_hhmm: str, end_hhmm: str) -> bool:
     else:
         # 日跨ぎ（例: 23:00 〜 06:00）
         return cur_minutes >= start_minutes or cur_minutes < end_minutes
+
+
+def parse_iso_datetime(value: Any) -> datetime | None:
+    """ISO 形式の日時文字列を解釈する。naive は UTC とみなし、失敗時は None。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
+def parse_iso_timestamp(value: Any) -> float:
+    """ISO 形式の日時文字列を Unix タイムスタンプへ変換する。失敗時は 0.0。"""
+    dt = parse_iso_datetime(value)
+    if dt is None:
+        return 0.0
+    return dt.timestamp()
 

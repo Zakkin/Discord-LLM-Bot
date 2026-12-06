@@ -12,7 +12,7 @@ import discord
 
 from lib.text_utils import compact_whitespace, truncate_text
 
-from ollama_bot.common.config_helpers import cfg
+from ollama_bot.common.config_helpers import cfg, cfg_bool
 from ollama_bot.common.discord_helpers import (
     ContextTurn,
     author_id,
@@ -63,450 +63,46 @@ from .analyzer import (
 )
 from . import discussed_topics
 from . import lessons
+from . import overlay_injector
+from . import reaction_reply_hint
 from .history_helpers import sort_context_lines_chronologically
+from .builder_parts.helpers import (
+    _EMOJI_RE,
+    _MEMORY_LINE_PREFIX_RE,
+    _REACTION_SUFFIX_RE,
+    _REPLY_TARGET_IN_SPEAKER_RE,
+    _collect_reply_root_burst,
+    _collect_same_author_burst_continuation_texts,
+    _dedup_context_lines_preferring_reactions,
+    _detect_recent_bot_utterance_tsukkomi,
+    _drop_future_context_lines,
+    _extract_clean_speaker_name,
+    _format_reply_tree_context,
+    _format_user_calling_name,
+    _future_only_context_lines,
+    _has_reaction_suffix,
+    _is_bot_utterance_already_present,
+    _normalize_context_line_key,
+    _parse_formatted_memory_provenance,
+    _select_target_memories_for_source_question,
+    _strip_reaction_suffix,
+    sanitize_deliberation_avoid,
+)
+from .builder_parts.trimming import (
+    _KNOWN_SECTION_PREFIXES,
+    _PROTECTED_SECTION_HEADERS,
+    _extract_section_header,
+    _is_protected_section_header,
+    _measure_prompt_sections,
+    _trim_user_prompt_parts_to_budget,
+)
+from .builder_parts.break_prompts import (
+    build_break_reply_prompt,
+    build_memory_break_prompt,
+    build_user_interest_break_prompt,
+)
 
 log = logging.getLogger("harness.agent.prompt_manager.builder")
-
-
-def _format_reply_tree_context(
-    reply_chain: list[discord.Message],
-    *,
-    bot_user_id: Optional[int] = None,
-    cached_parent_turn: Optional[dict[str, Any]] = None,
-) -> list[str]:
-    lines: list[str] = []
-    if cached_parent_turn:
-        p_name = str(cached_parent_turn.get("name") or "ユーザー")
-        p_content = str(cached_parent_turn.get("content") or "").strip()
-        if p_content:
-            p_content_clean = compact_whitespace(p_content)
-            p_content_clean = truncate_text(p_content_clean, 100)
-            lines.append(f"・『{p_name}』: 「{p_content_clean}」")
-
-    for msg in reply_chain:
-        aid = author_id(msg)
-        is_bot = bot_user_id is not None and aid == bot_user_id
-        m_name = "あなた（AI）" if is_bot else f"『{display_name(msg)}』"
-        m_content = compact_whitespace(content(msg))
-        if not m_content:
-            continue
-        max_len = 100 if is_bot else 120
-        m_content = truncate_text(m_content, max_len)
-        lines.append(f"・{m_name}: 「{m_content}」")
-    return lines
-
-
-def _detect_recent_bot_utterance_tsukkomi(
-    user_text: str,
-    recent_bot_utterances: list[str],
-) -> tuple[bool, str, str]:
-    """ユーザーの最新発言が、直近のBot自身の発言に対するツッコミ・疑問であるかを判定する。"""
-    raw_user = str(user_text or "").strip()
-    if not raw_user:
-        return False, "", ""
-    clean_user = re.sub(r"^[（(][^）)]*?への返信[）)]\s*", "", raw_user, flags=re.DOTALL).strip()
-    clean_user = re.sub(r"^[（(].*?への返信[）)]\s*", "", clean_user, flags=re.DOTALL).strip()
-    # 意見・感想・質問の構文（〜についてどう思う等）は自発言へのツッコミではない
-    if any(op in clean_user for op in ("どう思う", "どう考える", "どう？", "どうですか", "教えて", "教えろ")):
-        return False, "", ""
-
-    # 呼称・口調・敬称へのツッコミ（呼び捨て、タメ口、さん付けなど）は直前発言本文に単語が含まれていなくても成立する
-    manner_and_address_keywords = (
-        "呼び捨て", "タメ口", "ため口", "タメぐち", "敬語", "さん付け", "ちゃん付け", "君付け", "くん付け", "呼び方", "急にタメ",
-    )
-    for kw in manner_and_address_keywords:
-        if kw in clean_user:
-            for utterance in recent_bot_utterances:
-                raw_u = str(utterance or "").strip()
-                if raw_u:
-                    return True, raw_u, kw
-
-    is_question_or_tsukkomi = any(q in clean_user for q in ("？", "?", "なの", "ですか", "だっけ", "言った", "言ってた", "誰のこと", "何言って", "どういうこと"))
-    if not is_question_or_tsukkomi:
-        return False, "", ""
-
-    compact_user = re.sub(r"[？?！!。、\s]", "", clean_user)
-    if not compact_user:
-        return False, "", ""
-
-    time_and_topic_keywords = [
-        "朝", "昼", "夜", "深夜", "昨日", "今日", "明日", "今朝", "今夜",
-        "起き", "寝", "叫", "誰のこと", "何言って", "何のこと", "誰それ", "何の話",
-    ]
-    user_keywords = [kw for kw in time_and_topic_keywords if kw in compact_user]
-    if len(compact_user) <= 8:
-        stem = compact_user.rstrip("なののかですがだよだね")
-        if stem and len(stem) >= 2 and stem not in user_keywords:
-            user_keywords.append(stem)
-
-    for utterance in recent_bot_utterances:
-        raw_u = str(utterance or "").strip()
-        if not raw_u:
-            continue
-        for kw in user_keywords:
-            if kw and len(kw) >= 1 and kw in raw_u:
-                return True, raw_u, kw
-
-    return False, "", ""
-
-
-_MEMORY_LINE_PREFIX_RE = re.compile(r"^\[(?P<meta>[^\]]+)\]\s*(?P<body>.+)$", re.DOTALL)
-
-
-def _parse_formatted_memory_provenance(line: str) -> tuple[str, str]:
-    """フォーマット済み記憶行 `[時間 / 出所: ...] 本文` から `(本文, 出所表示)` を抽出する。"""
-    raw = str(line or "").strip()
-    if not raw or raw.startswith("[過去の出来事]"):
-        return "", ""
-    m = _MEMORY_LINE_PREFIX_RE.match(raw)
-    if not m:
-        return raw, "不明"
-    meta = m.group("meta")
-    body = m.group("body").strip()
-    source_val = "不明"
-    for part in meta.split("/"):
-        p = part.strip()
-        if p.startswith("出所:") or p.startswith("出所："):
-            source_val = re.sub(r"^出所[:：]\s*", "", p).strip() or "不明"
-            break
-    return body, source_val
-
-
-def _select_target_memories_for_source_question(
-    memory_candidates: Sequence[str],
-    *,
-    user_text: str,
-    last_assistant_text: str = "",
-) -> list[tuple[str, str]]:
-    """出所質問の対象（固有名詞・数値）に当たる記憶行の `(content, source)` リストを返す。"""
-    parsed_list: list[tuple[str, str]] = []
-    seen_bodies: set[str] = set()
-    for line in memory_candidates:
-        body, src = _parse_formatted_memory_provenance(line)
-        if body and body not in seen_bodies:
-            seen_bodies.add(body)
-            parsed_list.append((body, src))
-    if not parsed_list:
-        return []
-
-    query_src = f"{user_text} {last_assistant_text}"
-    tokens = set(
-        re.findall(
-            r"(?<!\d)\d+(?:\.\d+)?(?!\d)|[\u4E00-\u9FFF]{2,}|[\u30A0-\u30FFー]{2,}|[A-Za-z0-9_]{2,}",
-            query_src,
-        )
-    )
-    stop_tokens = {"何で", "なんで", "どこで", "誰が", "出所", "ソース", "元ネタ", "根拠", "出典", "知ってる", "覚えた", "言った", "あなた", "コイト", "返信"}
-    tokens = {t for t in tokens if t not in stop_tokens and len(t) < 15}
-
-    matched = [
-        (body, src)
-        for body, src in parsed_list
-        if any(t in body for t in tokens)
-    ]
-    if matched:
-        return matched[:2]
-    return parsed_list[:1]
-
-
-def _format_user_calling_name(name: str) -> str:
-    clean = str(name or "").strip()
-    if not clean:
-        return "あなた"
-    if clean.endswith(("さん", "くん", "君", "ちゃん", "氏", "先生", "たん")):
-        return clean
-    return f"{clean}さん"
-
-
-def _future_only_context_lines(
-    message: discord.Message,
-    items: Iterable[Mapping[str, Any]],
-) -> set[str]:
-    """返信対象メッセージより後（未来）の項目にしか存在しない発言行の集合を返す。
-
-    対象メッセージ以前にも同一文面の行が存在する場合は誤除外を避けるため対象外とする。
-    対象メッセージ自身の行は「過去側」として扱う（除外しない）。
-    """
-    boundary_id, boundary_ts = context_boundary_of(message)
-    if boundary_id is None and boundary_ts is None:
-        return set()
-    future_lines: set[str] = set()
-    past_lines: set[str] = set()
-    for item in items:
-        line = str(item.get("line") or "").strip()
-        if not line:
-            continue
-        if is_context_item_after_boundary(
-            item,
-            boundary_id=boundary_id,
-            boundary_ts=boundary_ts,
-            exclude_boundary_message=False,
-        ):
-            future_lines.add(line)
-        else:
-            past_lines.add(line)
-    return future_lines - past_lines
-
-
-def _drop_future_context_lines(lines: list[str], future_only_lines: set[str]) -> list[str]:
-    """会話履歴行から未来メッセージの行を取り除く（プロンプト未来混入の最終防御）。"""
-    if not future_only_lines:
-        return list(lines)
-    kept = [line for line in lines if str(line or "").strip() not in future_only_lines]
-    if len(kept) != len(lines):
-        log.info(
-            "[prompt-manager] Dropped %d future context line(s) newer than the reply target",
-            len(lines) - len(kept),
-        )
-    return kept
-
-
-def _collect_same_author_burst_continuation_texts(
-    message: discord.Message,
-    items: Iterable[Mapping[str, Any]],
-    *,
-    max_window_sec: float = 15.0,
-    max_messages: int = 3,
-) -> list[str]:
-    """対象メッセージが『novelaiさあ』等の未完結な話題切り出し短文である場合、
-    直後 max_window_sec 秒以内に同一話者が連投した補足メッセージ本文を時系列順で返す。
-    """
-    from .thread_tracker import looks_like_incomplete_topic_opener
-    target_text = str(content(message) or "").strip()
-    if not looks_like_incomplete_topic_opener(target_text):
-        return []
-
-    target_aid = author_id(message)
-    if target_aid is None:
-        return []
-    boundary_id, boundary_ts = context_boundary_of(message)
-    if boundary_id is None and boundary_ts is None:
-        return []
-
-    continuations: list[str] = []
-    seen_texts: set[str] = {target_text}
-    for item in items:
-        if item.get("author_id") != target_aid:
-            continue
-        if item.get("role") == "assistant":
-            continue
-        if not is_context_item_after_boundary(
-            item,
-            boundary_id=boundary_id,
-            boundary_ts=boundary_ts,
-            exclude_boundary_message=True,
-        ):
-            continue
-        item_ts = item.get("created_at_ts")
-        if boundary_ts is not None and isinstance(item_ts, (int, float)):
-            if (float(item_ts) - float(boundary_ts)) > max_window_sec:
-                continue
-        c_text = str(item.get("content") or "").strip()
-        if not c_text:
-            raw_line = str(item.get("line") or "").strip()
-            if ":" in raw_line:
-                c_text = raw_line.split(":", 1)[1].strip()
-        c_text = re.sub(r"\s*\[(?:Bot)?リアクション:[^\]]+\]\s*$", "", c_text).strip()
-        if c_text and c_text not in seen_texts:
-            seen_texts.add(c_text)
-            continuations.append(c_text)
-            if len(continuations) >= max_messages:
-                break
-    return continuations
-
-
-_REACTION_SUFFIX_RE = re.compile(r"\s*\[(?:Bot)?リアクション:[^\]]+\]\s*$")
-_EMOJI_RE = re.compile(
-    r"[\U00010000-\U0010ffff\u2600-\u27ff\u2300-\u23ff\u200d\ufe0e\ufe0f]"
-)
-_REPLY_TARGET_IN_SPEAKER_RE = re.compile(r"\((>>[^)]*)\)")
-
-
-def _strip_reaction_suffix(line: str) -> str:
-    """履歴行末尾の `[リアクション: ...]` サフィックスを除去したベース文字列を返す。"""
-    return _REACTION_SUFFIX_RE.sub("", str(line or "").strip()).strip()
-
-
-def _has_reaction_suffix(line: str) -> bool:
-    """履歴行末尾に `[リアクション: ...]` サフィックスが含まれるか判定する。"""
-    return bool(_REACTION_SUFFIX_RE.search(str(line or "").strip()))
-
-
-def _normalize_context_line_key(line: str) -> str:
-    """比較用ベース文字列を生成する。末尾リアクション除去および (>>...) 内の感情絵文字の揺れを正規化する。"""
-    base = _strip_reaction_suffix(line)
-    if not base:
-        return ""
-
-    def _clean_reply_target(m: re.Match[str]) -> str:
-        inner = m.group(1)
-        cleaned = _EMOJI_RE.sub("", inner)
-        cleaned = re.sub(r"^>>\s*", ">>", cleaned).strip()
-        return f"({cleaned})"
-
-    return _REPLY_TARGET_IN_SPEAKER_RE.sub(_clean_reply_target, base)
-
-
-def _extract_clean_speaker_name(line: str) -> str:
-    raw = str(line or "").strip()
-    if not raw or raw.startswith("※"):
-        return ""
-    raw = re.sub(r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)+", "", raw).strip()
-    if ":" not in raw and "：" not in raw:
-        return ""
-    raw_speaker = re.split(r"[:：]", raw, maxsplit=1)[0].strip()
-    while True:
-        next_speaker = re.sub(
-            r"\s*(?:\((?:>>[^)]*|独立発言|[^)]*への返信)\)|\[(?:>>[^\]]*|独立発言|[^\]]*への返信)\])\s*$",
-            "",
-            raw_speaker,
-        ).strip()
-        if next_speaker == raw_speaker:
-            break
-        raw_speaker = next_speaker
-    return raw_speaker.strip()
-
-
-def _collect_reply_root_burst(
-    context_lines: Sequence[str],
-    root_text: str,
-    root_author: str,
-    max_lines: int = 3,
-) -> list[str]:
-    """返信ツリー起点の発言の直前にある、同じ発言者の連続投稿行（最大 max_lines 行）を時系列順で返す。"""
-    root = str(root_text or "").strip()
-    author = str(root_author or "").strip()
-    if not root or not author:
-        return []
-    idx = -1
-    for i, line in enumerate(context_lines):
-        if root in str(line):
-            idx = i
-    if idx <= 0:
-        return []
-    burst: list[str] = []
-    j = idx - 1
-    while j >= 0 and len(burst) < max_lines:
-        if _extract_clean_speaker_name(context_lines[j]) != author:
-            break
-        burst.insert(0, str(context_lines[j]))
-        j -= 1
-    return burst
-
-
-def _dedup_context_lines_preferring_reactions(
-    *line_groups: Iterable[str],
-    exclude_base_lines: set[str] | None = None,
-) -> list[str]:
-    """末尾の `[リアクション: ...]` を除き、(>>...) 内の絵文字差分を正規化したベースキーで重複排除し、リアクション情報付きの行を優先保持する。"""
-    excluded = {
-        _normalize_context_line_key(x)
-        for x in (exclude_base_lines or set())
-        if _normalize_context_line_key(x)
-    }
-    merged: list[str] = []
-    base_to_idx: dict[str, int] = {}
-    for group in line_groups:
-        for raw_line in group:
-            line = str(raw_line or "").strip()
-            if not line:
-                continue
-            base = _normalize_context_line_key(line)
-            if not base or base in excluded:
-                continue
-            if base in base_to_idx:
-                idx = base_to_idx[base]
-                if not _has_reaction_suffix(merged[idx]) and _has_reaction_suffix(line):
-                    merged[idx] = line
-            else:
-                base_to_idx[base] = len(merged)
-                merged.append(line)
-    return merged
-
-
-def sanitize_deliberation_avoid(
-    avoid: str,
-    *,
-    reply_strategy: str = "",
-    is_request: bool = False,
-) -> str:
-    """事前分析（Pre-reply analyzer）が生成した avoid の主客逆転・自己矛盾をサニタイズする。
-
-    特に「要望を受け止める」「リクエストに応じる」などの受容動作が avoid（避けること）に
-    指定されているケースや、「要望を受け止めるのを避ける」のように自己矛盾しているケースを
-    安全な指示に修正・除去する。また相手の語彙尊重に反する誤った指示も防護する。
-    """
-    raw = str(avoid or "").strip()
-    if not raw:
-        return ""
-
-    # 1. 相手の語彙や表現の尊重に反する誤った avoid（「相手の単語を使うのを避ける」等）
-    if re.search(r"相手の(?:言葉|単語|表現|名詞|固有名詞)を(?:使う|そのまま使う|用いる)(?:のを避ける|を避ける)", raw):
-        log.warning("[prompt-manager] Harmful vocabulary avoidance directive sanitized: %r", raw)
-        return "文頭で相手の文を丸写しするオウム返しを避ける"
-
-    # 2. 「要望・リクエスト」関連の主客逆転・自己矛盾パターン
-    request_receptive_patterns = [
-        r"要望を受け止め",
-        r"要望に応え",
-        r"要望に乗っか",
-        r"リクエストに応",
-        r"リクエストを受け止め",
-        r"言葉遊びに付き合",
-        r"相手の要望を受け",
-        r"相手のリクエスト",
-        r"指定された言葉を言",
-    ]
-
-    has_negative_avoid_target = any(
-        kw in raw for kw in ("拒絶", "無視", "放棄", "断る", "突っぱね", "突き放す", "冷たい態度", "頭ごなし")
-    )
-
-    for pat in request_receptive_patterns:
-        if re.search(pat, raw):
-            # 「要望を受け止めるのを避ける」のような明白な自己矛盾
-            if re.search(rf"{pat}[^。、\n]*(?:のを避ける|を避ける|ことのないよう|しないように)", raw):
-                log.warning("[prompt-manager] Contradictory avoid directive detected and sanitized: %r", raw)
-                return "頭ごなしな拒絶やリクエストの放棄を避ける"
-            # 「要望を受け止め、キャラクターらしくリアクションする」のように肯定行動がそのまま avoid に入っている場合
-            elif not has_negative_avoid_target:
-                log.warning("[prompt-manager] Inverted positive action in avoid directive sanitized: %r", raw)
-                return "頭ごなしな拒絶やリクエストの放棄を避ける"
-    # 3. クイズ・パズル・暗号解読を無理に雑談・人間同士とみなして解答放棄するパターン
-    if any(kw in raw for kw in ("暗号", "ゲーム", "パズル", "クイズ")) and any(
-        kw in raw for kw in ("雑談として", "人間同士", "無理に", "AIへの依頼", "AI への依頼", "自分宛て")
-    ):
-        log.warning("[prompt-manager] Puzzle avoidance directive sanitized: %r", raw)
-        return "解答を放棄したり雑談としてはぐらかすのを避け、法則を推論して答える"
-
-    # 4. 人間同士のやり取りに対するメタ禁止文の引き写し・二重否定パターン
-    # （例: "人間同士のやり取りを無理に AI 宛てと解釈せず、文脈を破壊する" 等）
-    if any(kw in raw for kw in ("文脈を破壊", "解釈せず", "無理にAI宛て", "無理に自分宛て")) or (
-        "人間同士" in raw and any(kw in raw for kw in ("破壊", "解釈せず", "無視せず", "当事者"))
-    ):
-        log.warning("[prompt-manager] Meta forbidden text / double negation in avoid sanitized: %r", raw)
-        return "自分を当事者と誤認した被害者的な反応や話題拒絶を避ける"
-
-    return raw
-
-
-def _is_bot_utterance_already_present(
-    bot_text: str,
-    context_lines: list[str],
-    user_text_for_prompt: str = "",
-) -> bool:
-    """直前のAI発言がすでに会話履歴や返信引用プレフィックスに含まれているかを判定する。"""
-    clean_bt = str(bot_text or "").strip()
-    if not clean_bt:
-        return False
-    prefix = clean_bt[:60] if len(clean_bt) >= 60 else clean_bt
-    for line in context_lines:
-        line_str = str(line or "").strip()
-        if clean_bt in line_str or prefix in line_str:
-            return True
-    if clean_bt in user_text_for_prompt or prefix in user_text_for_prompt:
-        return True
-    return False
 
 
 async def _build_user_prompt(
@@ -1585,6 +1181,37 @@ async def _build_user_prompt(
         except Exception as _lessons_exc:
             log.debug("[prompt-manager] Failed to inject lessons block: %r", _lessons_exc)
 
+    # Harness² 宣言的オーバーレイ（Guardrails / On-demand Skill）の注入
+    if overlay_injector.is_harness_overlay_enabled():
+        try:
+            _persona_ns = memory_logic._persona_from_cfg(cfg)
+            _active_ov = await overlay_injector.fetch_active_overlay(
+                memory_store,
+                persona=_persona_ns,
+            )
+            if _active_ov is not None:
+                _ov_version, _ov_dict = _active_ov
+                _ctx_joined = "\n".join(context_lines[-6:]) if context_lines else ""
+                _intent_tags: list[str] = []
+                if isinstance(intent_info, Mapping):
+                    _raw_intent = str(intent_info.get("intent") or "").strip()
+                    if _raw_intent:
+                        _intent_tags.append(_raw_intent)
+                _rendered_ov = overlay_injector.render_overlay_prompt_blocks(
+                    _ov_dict,
+                    scope="discord_reply",
+                    user_text=user_text_for_prompt,
+                    context_text=_ctx_joined,
+                    intent_tags=_intent_tags,
+                )
+                if _rendered_ov.get("combined_reply_block"):
+                    parts += ["", str(_rendered_ov["combined_reply_block"])]
+                if isinstance(working_ctx, dict):
+                    working_ctx["active_overlay_version"] = _ov_version
+                    working_ctx["fired_skill_ids"] = list(_rendered_ov.get("fired_skill_ids") or [])
+        except Exception as _ov_exc:
+            log.debug("[prompt-manager] Failed to inject harness overlay block: %r", _ov_exc)
+
     other_users_in_context = set()
     for line in context_lines:
         if ":" not in line and "：" not in line:
@@ -2034,6 +1661,24 @@ async def _build_user_prompt(
     parts.extend(reply_target_reminder)
 
     raw_prompt = "\n".join(parts).strip()
+    try:
+        if context_lines and not is_standalone_topic and bool(cfg_bool("REACTION_REPLY_HINT_ENABLED", True)):
+            _reaction_intent_payload = (
+                {**intent_info, "deliberation_info": dict(deliberation_info)}
+                if isinstance(deliberation_info, dict)
+                else intent_info
+            )
+            if reaction_reply_hint.should_apply_reaction_reply_hint(
+                clean_user_display_content,
+                intent_info=_reaction_intent_payload,
+                context_lines=context_lines,
+            ):
+                _reaction_hint_block = reaction_reply_hint.build_reaction_reply_hint_block()
+                if _reaction_hint_block:
+                    raw_prompt = f"{raw_prompt}\n{_reaction_hint_block}"
+                    log.info("[REACTION_HINT] injected (text_len=%d)", len(clean_user_display_content))
+    except Exception as _reaction_hint_exc:
+        log.debug("[REACTION_HINT] skipped due to error: %r", _reaction_hint_exc)
     final_prompt = append_chat_reply_output_suffix(raw_prompt)
 
     # 最終文字数と推定トークン数の事前計測とメタデータ格納
@@ -2072,563 +1717,7 @@ async def _build_user_prompt(
     return final_prompt, handled_message_ids, context_lines, last_assistant_text, intent_info, deliberation_info, prompt_state
 
 
-_PROTECTED_SECTION_HEADERS: tuple[str, ...] = (
-    "【直前の誤りの訂正指示（最重要）】",
-    "【否定済み主張の再主張禁止リスト】",
-    "【直近の出来事メモ（行為者と行動）】",
-    "【現在の会話状態メモ】",
-    "【思い出し: あなたの過去の発言について聞かれています】",
-    "【記憶の出所: 知識や発言の出所・根拠について聞かれています】",
-)
-
-_KNOWN_SECTION_PREFIXES: tuple[str, ...] = (
-    "最近の会話要約:",
-    "会話履歴:",
-    "直前のAI発言:",
-    "直前の会話文脈（参考）:",
-    "直近のチャンネル会話:",
-    "追加指示:",
-    "追加ルール:",
-    "添付・リンクの補足情報:",
-    "チャンネル要約:",
-    "この相手の過去の記憶や参考情報:",
-    "相手ごとの会話習慣プロファイル:",
-)
-
-
-def _extract_section_header(part: str) -> tuple[str | None, bool]:
-    """part の先頭行からセクション見出しと、見出し行単体かどうかを返す。"""
-    lines = str(part or "").splitlines()
-    if not lines:
-        return None, False
-    first_line = lines[0].strip()
-    if not first_line:
-        return None, False
-    if first_line.startswith("【"):
-        end_idx = first_line.find("】")
-        if end_idx >= 0:
-            header = first_line[: end_idx + 1]
-            rest = first_line[end_idx + 1 :].strip()
-            return header, (len(lines) == 1 and not rest)
-        return first_line, (len(lines) == 1)
-    for prefix in _KNOWN_SECTION_PREFIXES:
-        if first_line.startswith(prefix):
-            rest = first_line[len(prefix) :].strip()
-            return prefix, (len(lines) == 1 and not rest)
-    return None, False
-
-
-def _is_protected_section_header(part: str) -> bool:
-    """指定された part が保護対象セクションの見出しであるかを判定する。"""
-    raw = str(part or "").strip()
-    if not raw:
-        return False
-    if raw in _PROTECTED_SECTION_HEADERS:
-        return True
-    first_line = raw.splitlines()[0].strip()
-    if first_line in _PROTECTED_SECTION_HEADERS:
-        return True
-    header, _ = _extract_section_header(raw)
-    return bool(header and header in _PROTECTED_SECTION_HEADERS)
-
-
-def _measure_prompt_sections(parts: list[str]) -> list[tuple[str, int]]:
-    """parts を見出し単位のセクションに分け、(見出し, 文字数) の列を返す（計測専用）。"""
-    sections: list[list[Any]] = []
-    active_idx: int | None = None
-
-    for part in parts:
-        raw = str(part or "")
-        if not raw.strip():
-            active_idx = None
-            continue
-        header, is_header_only = _extract_section_header(raw)
-        if header is not None:
-            sections.append([header, len(raw)])
-            active_idx = (len(sections) - 1) if is_header_only else None
-        elif active_idx is not None:
-            sections[active_idx][1] += len(raw)
-        else:
-            sections.append(["(見出しなし)", len(raw)])
-
-    return [(str(name), int(chars)) for name, chars in sections]
-
-
-def _trim_user_prompt_parts_to_budget(
-    parts: list[str],
-    max_chars: int,
-    protected_lines: Sequence[str] = (),
-) -> list[str]:
-    """ユーザープロンプト全体の文字数が上限を超える場合、優先度の低いセクションから段階的にトリミングする。
-
-    優先度高（死守）: 対象メッセージ、現在の対話相手、返信関係、キャラ人格、推論/パズル指示、
-                    訂正・否定された主張、会話状態メモ（recent_events含む）、思い出しブロック、記憶の出所ブロック
-    優先度低（削減可）: 並行スレッド一覧 → 習慣プロファイル・関心事 → 会話要約 → 古い会話履歴 → ツールカタログ・長期記憶候補
-    """
-    current_raw = "\n".join(parts).strip()
-    if len(current_raw) <= max_chars:
-        return parts
-
-    log.warning(
-        "[prompt-manager] User prompt exceeded budget (%d > %d); applying graceful trimming",
-        len(current_raw),
-        max_chars,
-    )
-    _section_sizes = _measure_prompt_sections(parts)
-    _top = sorted(_section_sizes, key=lambda kv: kv[1], reverse=True)[:3]
-    log.warning(
-        "[prompt-manager] prompt section sizes: total=%d sections=%d top=%s",
-        len(current_raw),
-        len(_section_sizes),
-        ", ".join(f"{name}={chars}" for name, chars in _top),
-    )
-
-    trimmed_parts = list(parts)
-
-    # 1. 並行スレッド一覧の削減
-    _stage1_headers = (
-        "【並行して進行中の別の話題（混同禁止）】",
-        "【進行中の並行トピック（別スレッド）】",
-        "【進行中のマルチトピック】",
-    )
-    new_parts: list[str] = []
-    skip_section = False
-    for p in trimmed_parts:
-        if _is_protected_section_header(p):
-            skip_section = False
-            new_parts.append(p)
-            continue
-        p_header, p_header_only = _extract_section_header(p)
-        if p in _stage1_headers or p_header in _stage1_headers:
-            if p_header_only or "\n" not in p:
-                skip_section = True
-            continue
-        if skip_section and (p == "" or (p.startswith("【") and not p.startswith("※"))):
-            skip_section = False
-        if not skip_section:
-            new_parts.append(p)
-    trimmed_parts = new_parts
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 2. 会話習慣プロファイルや関心事、出来事の記憶を削減
-    _stage2_headers = (
-        "【相手ごとの会話習慣プロファイル】",
-        "【相手の関心事・興味】",
-        "【関連する出来事の記憶】",
-    )
-    new_parts = []
-    skip_section = False
-    for p in trimmed_parts:
-        if _is_protected_section_header(p):
-            skip_section = False
-            new_parts.append(p)
-            continue
-        p_header, p_header_only = _extract_section_header(p)
-        if p in _stage2_headers or p_header in _stage2_headers:
-            if p_header_only or "\n" not in p:
-                skip_section = True
-            continue
-        if skip_section and (p == "" or (p.startswith("【") and not p.startswith("※"))):
-            skip_section = False
-        if not skip_section:
-            new_parts.append(p)
-    trimmed_parts = new_parts
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 3. 会話要約を削減
-    _stage3_headers = ("最近の会話要約:", "【チャンネル要約】")
-    new_parts = []
-    skip_section = False
-    for p in trimmed_parts:
-        if _is_protected_section_header(p):
-            skip_section = False
-            new_parts.append(p)
-            continue
-        p_header, p_header_only = _extract_section_header(p)
-        if p in _stage3_headers or p_header in _stage3_headers:
-            if p_header_only or "\n" not in p:
-                skip_section = True
-            continue
-        if skip_section and (p == "" or p.startswith("【") or p.startswith("直前のAI発言:") or p.startswith("会話履歴:")):
-            skip_section = False
-        if not skip_section:
-            new_parts.append(p)
-    trimmed_parts = new_parts
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 3.5 システムプロンプトと重複する固定ルール文（USER_REPLY_BASE_PARTS）を1行に圧縮（会話履歴より先に削る）
-    _base_keep = set(USER_REPLY_BASE_PARTS[:2])
-    _base_set = set(USER_REPLY_BASE_PARTS)
-    _compact_note = (
-        "※返答時の禁止事項・口調ルールはシステムプロンプトの【絶対厳守ルール】1〜28に従ってください"
-        "（オウム返し・キメラ合成・メタ無知表明・第三者解説・自分宛てと誤認した困惑は厳禁）。"
-    )
-    new_parts = []
-    inserted_note = False
-    for p in trimmed_parts:
-        if not _is_protected_section_header(p) and p in _base_set and p not in _base_keep:
-            if not inserted_note:
-                new_parts.append(_compact_note)
-                inserted_note = True
-            continue
-        new_parts.append(p)
-    trimmed_parts = new_parts
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 4. 会話履歴が長い場合、直近3行のみに切り詰める（古い履歴から優先的にトリミング）
-    has_history = False
-    history_idx = -1
-    for i, p in enumerate(trimmed_parts):
-        if not _is_protected_section_header(p) and p == "会話履歴:":
-            history_idx = i
-            has_history = True
-            break
-    if has_history and history_idx >= 0:
-        end_idx = history_idx + 1
-        while (
-            end_idx < len(trimmed_parts)
-            and trimmed_parts[end_idx] != ""
-            and not _is_protected_section_header(trimmed_parts[end_idx])
-            and not trimmed_parts[end_idx].startswith("【")
-        ):
-            end_idx += 1
-        history_lines = trimmed_parts[history_idx + 1:end_idx]
-        if len(history_lines) > 3:
-            protected = [str(x).strip() for x in protected_lines if str(x).strip()]
-            tail = history_lines[-3:]
-            kept_protected = [
-                ln for ln in history_lines[:-3]
-                if any(pl and (pl in ln or ln in pl) for pl in protected)
-            ][-3:]
-            trimmed_parts = (
-                trimmed_parts[:history_idx + 1]
-                + kept_protected
-                + tail
-                + trimmed_parts[end_idx:]
-            )
-    else:
-        for i, p in enumerate(trimmed_parts):
-            if not _is_protected_section_header(p) and p.startswith("会話履歴:\n"):
-                lines = p.splitlines()
-                history_lines = lines[1:]
-                if len(history_lines) > 3:
-                    protected = [str(x).strip() for x in protected_lines if str(x).strip()]
-                    tail = history_lines[-3:]
-                    kept_protected = [
-                        ln for ln in history_lines[:-3]
-                        if any(pl and (pl in ln or ln in pl) for pl in protected)
-                    ][-3:]
-                    trimmed_parts[i] = "\n".join([lines[0], *kept_protected, *tail])
-                break
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 5. ツールカタログが長大な場合、概要のみにトリミング
-    for i, p in enumerate(trimmed_parts):
-        if (
-            not _is_protected_section_header(p)
-            and p == "【利用可能なツール（外部連携・MCP機能）】"
-            and i + 1 < len(trimmed_parts)
-            and not _is_protected_section_header(trimmed_parts[i + 1])
-        ):
-            if len(trimmed_parts[i + 1]) > 500:
-                trimmed_parts[i + 1] = trimmed_parts[i + 1][:500] + "\n...(以降のツール定義は省略)"
-            break
-        if not _is_protected_section_header(p) and p.startswith("【利用可能なツール（外部連携・MCP機能）】\n"):
-            header_line, body = p.split("\n", 1)
-            if len(body) > 500:
-                trimmed_parts[i] = header_line + "\n" + body[:500] + "\n...(以降のツール定義は省略)"
-            break
-
-    current_raw = "\n".join(trimmed_parts).strip()
-    if len(current_raw) <= max_chars:
-        return trimmed_parts
-
-    # 6. それでも超過する場合、長期記憶候補を削減
-    _stage6_headers = ("【この相手に関係すると確認できた記憶】",)
-    new_parts = []
-    skip_section = False
-    for p in trimmed_parts:
-        if _is_protected_section_header(p):
-            skip_section = False
-            new_parts.append(p)
-            continue
-        p_header, p_header_only = _extract_section_header(p)
-        if p in _stage6_headers or p_header in _stage6_headers:
-            if p_header_only or "\n" not in p:
-                skip_section = True
-            continue
-        if skip_section and (p == "" or (p.startswith("【") and not p.startswith("※")) or p.startswith("直前のAI発言:")):
-            skip_section = False
-        if not skip_section:
-            new_parts.append(p)
-    trimmed_parts = new_parts
-
-    return trimmed_parts
-
-
 build_user_prompt = _build_user_prompt
-
-
-def build_memory_break_prompt(
-    *,
-    user_text_for_prompt: str,
-    target_name: str = "ユーザー",
-    bot_primary_name: str = "AI",
-    bot_user_id: int | None = None,
-    reply_style_guard: str = "",
-    extra_reply_rule: str = "",
-    channel_summary: str | None = None,
-    memory_lines: list[str] | None = None,
-    last_assistant_text: str = "",
-    target_is_ai: bool = False,
-    should_clarify: bool = False,
-    mentioned_parts: list[str] | None = None,
-    habit_profile_lines: list[str] | None = None,
-    core_beliefs: list[str] | None = None,
-    target_aliases: list[str] | None = None,
-    target_uid: int | None = None,
-    media_prompt_parts: list[str] | None = None,
-    context_lines: Sequence[str] | None = None,
-    topic_origin: str = "",
-) -> str:
-    """記憶（長期記憶・直前文脈）を材料にした話題転換（BREAK）プロンプトを構築する。"""
-    clean_target = str(target_name or "").strip() or "ユーザー"
-    bot_mention_str = f"<@{bot_user_id}>" if bot_user_id else ""
-    from .system_prompts import build_break_prompt_parts
-    break_parts = build_break_prompt_parts(
-        user_text_for_prompt,
-        reply_style_guard=reply_style_guard,
-        extra_reply_rule=extra_reply_rule,
-        channel_summary=channel_summary,
-        memory_lines=memory_lines,
-        last_assistant_text=last_assistant_text,
-        target_is_ai=target_is_ai,
-        should_clarify=should_clarify,
-        target_name=clean_target,
-        context_lines=context_lines,
-        topic_origin=topic_origin,
-    )
-    if mentioned_parts:
-        insert_idx = 2
-        if len(break_parts) >= insert_idx:
-            break_parts = break_parts[:insert_idx] + ["", *mentioned_parts] + break_parts[insert_idx:]
-        else:
-            break_parts += ["", *mentioned_parts]
-
-    if habit_profile_lines:
-        break_parts.extend([
-            "",
-            "相手ごとの会話習慣プロファイル:",
-            "※軽い傾向として反映し、最新の発言内容を優先してください。",
-        ])
-        break_parts.extend([f"- {line}" for line in habit_profile_lines])
-
-    if media_prompt_parts:
-        break_parts.extend(list(media_prompt_parts))
-
-    if core_beliefs:
-        from .budget import format_core_beliefs_for_prompt
-        break_parts.extend(
-            format_core_beliefs_for_prompt(
-                core_beliefs,
-                current_user_name=clean_target,
-                aliases=target_aliases,
-                target_user_id=target_uid,
-            )
-        )
-
-    break_parts.extend([
-        "",
-        "【現在の対話相手】",
-        f"サーバーニックネーム（表示名）: 『{clean_target}』さん",
-        "※あなたが今話している相手です。相手との距離感を自然に保ってください。",
-        f"※相手を呼ぶ・お礼を言う場合は、アカウント名やユーザーIDではなく必ず現在の対話相手のサーバーニックネーム（『{clean_target}』さん等）を使ってください。あなた自身の名前（{bot_primary_name}等）や自分へのメンション（{bot_mention_str}等）で相手を呼ぶことは絶対に禁止です。",
-        f"※ユーザーが発言内であなた（{bot_primary_name}）を呼んだりメンションした場合でも、それはあなたへの呼びかけであり、相手の名前ではありません。返答文中にあなた自身へのメンションを含めないでください。",
-    ])
-    return "\n".join(break_parts)
-
-
-def build_user_interest_break_prompt(
-    *,
-    user_text_for_prompt: str,
-    interest_block: str,
-    target_name: str = "ユーザー",
-    bot_primary_name: str = "AI",
-    bot_user_id: int | None = None,
-    reply_style_guard: str = "",
-    extra_reply_rule: str = "",
-    habit_profile_lines: list[str] | None = None,
-    core_beliefs: list[str] | None = None,
-    target_aliases: list[str] | None = None,
-    target_uid: int | None = None,
-    media_prompt_parts: list[str] | None = None,
-) -> str:
-    """サーバーメンバーの関心事を材料にした話題転換（BREAK）プロンプトを構築する。"""
-    clean_target = str(target_name or "").strip() or "ユーザー"
-    bot_mention_str = f"<@{bot_user_id}>" if bot_user_id else ""
-    parts: list[str] = [
-        "以下のメッセージは、直前の流れとは別話題である可能性があります。",
-    ]
-    if clean_target:
-        parts.append(
-            f"現在の対話相手（サーバーニックネーム）: 『{clean_target}』さん（※呼ぶ際はアカウント名ではなく必ずサーバーニックネームで呼んでください）"
-        )
-    parts.extend([
-        f"対象メッセージ: {user_text_for_prompt}",
-        "",
-        "今回は、直近の会話の流れや一般的な雑談ではなく、サーバーメンバーの関心事を材料にして話題を返してください。",
-        "特定のユーザーに自然に尋ねてもよいし（例: 『そういえば〇〇さん、〜〜はどうなった？』）、チャンネル全体に向けてその話題を投げかけてもよい。",
-        "データベースや分析結果を機械的に読み上げるような発言は禁止です。",
-        "話題の丸写しや箇条書きは禁止です。",
-    ])
-    if reply_style_guard:
-        parts.insert(1, reply_style_guard)
-    if extra_reply_rule:
-        parts.extend(["", extra_reply_rule])
-    parts.extend(["", "[サーバーメンバーの関心事]", interest_block])
-
-    if habit_profile_lines:
-        parts.extend([
-            "",
-            "相手ごとの会話習慣プロファイル:",
-            "※軽い傾向として反映し、最新の発言内容を優先してください。",
-        ])
-        parts.extend([f"- {line}" for line in habit_profile_lines])
-
-    if core_beliefs:
-        from .budget import format_core_beliefs_for_prompt
-        parts.extend(
-            format_core_beliefs_for_prompt(
-                core_beliefs,
-                current_user_name=clean_target,
-                aliases=target_aliases,
-                target_user_id=target_uid,
-            )
-        )
-
-    if media_prompt_parts:
-        parts.extend(list(media_prompt_parts))
-
-    parts.extend([
-        "",
-        "【現在の対話相手】",
-        f"サーバーニックネーム（表示名）: 『{clean_target}』さん",
-        "※あなたが今話している相手です。相手との距離感を自然に保ってください。",
-        f"※相手を呼ぶ・お礼を言う場合は、アカウント名やユーザーIDではなく必ず現在の対話相手のサーバーニックネーム（『{clean_target}』さん等）を使ってください。あなた自身の名前（{bot_primary_name}等）や自分へのメンション（{bot_mention_str}等）で相手を呼ぶことは絶対に禁止です。",
-        f"※ユーザーが発言内であなた（{bot_primary_name}）を呼んだりメンションした場合でも、それはあなたへの呼びかけであり、相手の名前ではありません。返答文中にあなた自身へのメンションを含めないでください。",
-    ])
-    return "\n".join(parts)
-
-
-def build_break_reply_prompt(
-    *,
-    source: str = "memory",
-    user_text_for_prompt: str,
-    target_name: str = "ユーザー",
-    bot_primary_name: str = "AI",
-    bot_user_id: int | None = None,
-    source_block: str = "",
-    reply_style_guard: str = "",
-    extra_reply_rule: str = "",
-    channel_summary: str | None = None,
-    memory_lines: list[str] | None = None,
-    last_assistant_text: str = "",
-    target_is_ai: bool = False,
-    should_clarify: bool = False,
-    mentioned_parts: list[str] | None = None,
-    habit_profile_lines: list[str] | None = None,
-    core_beliefs: list[str] | None = None,
-    target_aliases: list[str] | None = None,
-    target_uid: int | None = None,
-    media_prompt_parts: list[str] | None = None,
-    context_lines: Sequence[str] | None = None,
-    topic_origin: str = "",
-) -> str:
-    """話題転換（BREAK）プロンプトをソース種別（memory, x, img, user_interest）に応じて統一構築する。"""
-    src = str(source or "memory").strip().lower()
-    if src == "x":
-        from .research_prompts import build_x_timeline_break_prompt
-        return build_x_timeline_break_prompt(
-            user_text_for_prompt=user_text_for_prompt,
-            timeline_block=source_block,
-            target_name=target_name,
-            bot_primary_name=bot_primary_name,
-            bot_user_id=bot_user_id,
-            reply_style_guard=reply_style_guard,
-            extra_reply_rule=extra_reply_rule,
-            habit_profile_lines=habit_profile_lines,
-            core_beliefs=core_beliefs,
-            target_aliases=target_aliases,
-            target_uid=target_uid,
-            media_prompt_parts=media_prompt_parts,
-        )
-    if src == "img":
-        from .research_prompts import build_img_break_prompt
-        return build_img_break_prompt(
-            user_text_for_prompt=user_text_for_prompt,
-            img_block=source_block,
-            target_name=target_name,
-            bot_primary_name=bot_primary_name,
-            bot_user_id=bot_user_id,
-            reply_style_guard=reply_style_guard,
-            extra_reply_rule=extra_reply_rule,
-            habit_profile_lines=habit_profile_lines,
-            core_beliefs=core_beliefs,
-            target_aliases=target_aliases,
-            target_uid=target_uid,
-            media_prompt_parts=media_prompt_parts,
-        )
-    if src == "user_interest":
-        return build_user_interest_break_prompt(
-            user_text_for_prompt=user_text_for_prompt,
-            interest_block=source_block,
-            target_name=target_name,
-            bot_primary_name=bot_primary_name,
-            bot_user_id=bot_user_id,
-            reply_style_guard=reply_style_guard,
-            extra_reply_rule=extra_reply_rule,
-            habit_profile_lines=habit_profile_lines,
-            core_beliefs=core_beliefs,
-            target_aliases=target_aliases,
-            target_uid=target_uid,
-            media_prompt_parts=media_prompt_parts,
-        )
-    return build_memory_break_prompt(
-        user_text_for_prompt=user_text_for_prompt,
-        target_name=target_name,
-        bot_primary_name=bot_primary_name,
-        bot_user_id=bot_user_id,
-        reply_style_guard=reply_style_guard,
-        extra_reply_rule=extra_reply_rule,
-        channel_summary=channel_summary,
-        memory_lines=memory_lines,
-        last_assistant_text=last_assistant_text,
-        target_is_ai=target_is_ai,
-        should_clarify=should_clarify,
-        mentioned_parts=mentioned_parts,
-        habit_profile_lines=habit_profile_lines,
-        core_beliefs=core_beliefs,
-        target_aliases=target_aliases,
-        target_uid=target_uid,
-        media_prompt_parts=media_prompt_parts,
-        context_lines=context_lines,
-        topic_origin=topic_origin,
-    )
 
 
 __all__ = [

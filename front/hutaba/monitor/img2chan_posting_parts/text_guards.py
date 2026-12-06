@@ -868,3 +868,76 @@ def _img2chan_opening_hook_echo(comment: str, target_text: str) -> bool:
         if opening_norm[idx : idx + 4] in target_norm:
             return True
     return False
+
+
+# §193（項目67）短文感想への理解否認・説明要求パターン群。
+# front/discord 節89（§192）と同じパターン集合の複製であり、片方を変更した場合は他方も見直すこと。
+REACTION_DENIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "communication_denial",
+        re.compile(
+            r"(?:全然|さっぱり|まったく|全く|うまく|よく|あまり|あんまり|ほとんど)?"
+            r"伝わ(?:らな|らん|りません|って(?:こな|こん|きません|来な|来ん|来ません))"
+        ),
+    ),
+    (
+        "short_utterance_rejection",
+        re.compile(
+            r"(?:その一言|一言|それだけ|そんな(?:こと|事|ふう|風)?|急に|いきなり)"
+            r"(?:で|だけ|じゃ|では)?言われても"
+        ),
+    ),
+    (
+        "comprehension_denial",
+        re.compile(
+            r"(?:(?:何|なに)(?:のこと|の事|を言って|を言ってる|の話|が言いたい)(?:か|なのか)?|"
+            r"(?:意味|意図|文脈|話|主語)(?:が|も)?)"
+            r"(?:全然|さっぱり|まったく|全く|よく|ちょっと)?"
+            r"(?:(?:わ|分|判)(?:からな|かりません|からない|からん)|"
+            r"見えな|見えません|つかめな|掴めな|通じな|通じません)|"
+            r"(?:文脈|前提|主語|情報|説明)(?:が|も)?(?:足りな|足りません|不足|なくて|無くて|抜けて|省略され)|"
+            r"(?:さっぱり|全然|まったく|全く)(?:わ|分|判)(?:からな|かりません|からない|からん)|"
+            r"(?:理解できな|理解できません|把握できな|把握できません|読み取れな|読み取れません)"
+        ),
+    ),
+    (
+        "target_explanation_request",
+        re.compile(
+            r"(?:何|なに)(?:に|に対して|について|のことで|の事で)[^\n。！？!?]{0,16}?"
+            r"(?:んですか|なのですか|ですか|なんですか|でしょうか|なの[？?]|なんだよ|ってこと|って事)|"
+            r"(?:何|なに)が(?:そんなに(?:まで)?)?[^\n。！？!?]{0,12}?"
+            r"(?:んですか|なのですか|ですか|なんですか|でしょうか|なの[？?])|"
+            r"(?:何|なに|どれ|どこ)(?:のこと|の事|の話)(?:ですか|なんですか|でしょうか|なの|を言って)|"
+            r"(?:どういう(?:こと|事|意味)|何の意味)(?:ですか|なんですか|でしょうか|なの[？?])"
+        ),
+    ),
+    (
+        "explicit_explanation_request",
+        re.compile(
+            r"(?:ちゃんと|もっと|もう少し|具体的に|詳しく)?(?:説明して|教えて)"
+            r"(?:ください|下さい|くれ|ほしい|欲しい|もらえ|頂け|いただけ)|"
+            r"(?:具体的に|詳しく)(?:何|なに|どういう|どの)(?:が|を|に|の|こと|事)|"
+            r"(?:何|なに)を(?:指して|言って)(?:いる|る)(?:んですか|のですか|のか|の[？?]|ですか)|"
+            r"(?:主語|対象|理由|状況|経緯)(?:を|も)?(?:教えて|説明して|言って|書いて)"
+            r"(?:ください|下さい|くれ|ほしい|欲しい|もらえ)"
+        ),
+    ),
+)
+
+
+def find_reaction_denial_reason(text: Any) -> str | None:
+    """生成された返信文が理解否認・説明要求に該当する場合、理由カテゴリを返す（非該当は None）。"""
+    if not isinstance(text, str):
+        return None
+    body = _extract_hutaba_non_quote_body(text)
+    if not body:
+        return None
+    for label, pattern in REACTION_DENIAL_PATTERNS:
+        if pattern.search(body):
+            return label
+    return None
+
+
+def is_reaction_denial_reply(text: Any) -> bool:
+    """生成された返信文が短文感想に対する理解否認・説明要求かを判定する純関数。"""
+    return find_reaction_denial_reason(text) is not None

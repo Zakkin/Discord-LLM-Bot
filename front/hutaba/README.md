@@ -62,6 +62,7 @@
 | `IMAGE_SEARCH_API_TIMEOUT_SEC` | float | `15.0` | スレ画特定画像検索（search_image）のAPIタイムアウト秒数 |
 
 ## ディレクトリ構成
+- `__init__.py`: PEP 562（`__getattr__` / `__dir__`）による公開シンボル（`__all__` 全19件）の遅延エクスポート（`front.hutaba.utils` 経由の循環インポート防止）
 - `client/`: スレッド取得・HTML解析・投稿文サニタイズ・送信・カタログ取得 (`img2chan.py`, `img2channet_parts/`。プロンプト構築正本は `harness` へ委譲)
 - `monitor/`: スレッド監視・自発巡回投稿・そうだね学習・感情連携 (`img2chan*.py`)
 - `thread_reader.py`: スレッド調査結果からの返信文整形

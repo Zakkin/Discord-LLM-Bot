@@ -8,7 +8,17 @@ import contextlib
 import logging
 import re
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from front.hutaba.utils import (
+        _extract_img_post_body_lines,
+        _extract_img_quote_line_items,
+        _find_img_thread_post_cutoff_index,
+        _iter_img_thread_posts,
+        _normalize_img_post_no,
+        find_img_thread_quoted_posts,
+    )
 
 from .system_prompts import GROUNDING_RULE_CHARACTER_AND_MEME, GROUNDING_RULE_COMMUNITY_AND_INFRA
 
@@ -51,17 +61,6 @@ def _resolve_hutaba_board_domain(
     return f"{srv}.2chan.net"
 
 
-def _normalize_img_post_no(value: object) -> str:
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    match = re.search(r"No\.(\d+)", text, flags=re.IGNORECASE)
-    if match:
-        return match.group(1)
-    match = re.search(r"(?<!\d)(\d{6,})(?!\d)", text)
-    return match.group(1) if match else ""
-
-
 def _normalize_img_reply_no(value: object) -> int:
     if isinstance(value, bool):
         return 0
@@ -82,50 +81,8 @@ def _normalize_img_reply_no(value: object) -> int:
     return 0
 
 
-def _normalize_img_compare_line(text: object) -> str:
-    return re.sub(r"\s+", " ", str(text or "").strip()).strip()
-
-
-def _extract_img_quote_line_items(text: object) -> list[tuple[int, str]]:
-    items: list[tuple[int, str]] = []
-    for raw_line in str(text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines():
-        line = str(raw_line or "").strip()
-        if not line.startswith(">"):
-            continue
-        match = re.match(r"^(>+)", line)
-        depth = len(match.group(1)) if match else 1
-        normalized = _normalize_img_compare_line(line.lstrip(">").strip())
-        if normalized:
-            items.append((depth, normalized))
-    return items
-
-
 def _extract_img_quote_lines(text: object) -> list[str]:
     return [item[1] for item in _extract_img_quote_line_items(text)]
-
-
-def _extract_img_post_body_lines(text: object) -> list[str]:
-    raw_lines = [
-        str(raw_line or "").strip()
-        for raw_line in str(text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
-    ]
-    normalized_body = [_normalize_img_compare_line(line) for line in raw_lines if line and not line.startswith(">")]
-    normalized_body = [line for line in normalized_body if line]
-    if normalized_body:
-        return normalized_body
-    return [line for line in (_normalize_img_compare_line(line) for line in raw_lines if line) if line]
-
-
-def _dedupe_img_lines(lines: list[str]) -> list[str]:
-    deduped: list[str] = []
-    seen: set[str] = set()
-    for line in list(lines or []):
-        normalized = _normalize_img_compare_line(line)
-        if not normalized or normalized in seen:
-            continue
-        seen.add(normalized)
-        deduped.append(normalized)
-    return deduped
 
 
 def _find_img_thread_post(
@@ -160,127 +117,6 @@ def _find_img_thread_post(
                 "is_op": False,
             }
     return None
-
-
-def _iter_img_thread_posts(thread: dict[str, Any]) -> list[dict[str, Any]]:
-    posts: list[dict[str, Any]] = []
-    op_post_no = _normalize_img_post_no(thread.get("op_post_no"))
-    op_text = str(thread.get("op_text") or "").strip()
-    if op_post_no or op_text:
-        posts.append({
-            "post_no": op_post_no,
-            "number": 0,
-            "text": op_text,
-            "is_op": True,
-        })
-    for reply in list(thread.get("replies") or []):
-        posts.append({
-            "post_no": _normalize_img_post_no(reply.get("post_no")),
-            "number": int(reply.get("number") or 0),
-            "text": str(reply.get("text") or "").strip(),
-            "is_op": False,
-        })
-    return posts
-
-
-def _find_img_thread_post_cutoff_index(posts: list[dict[str, Any]], reply: dict[str, Any]) -> int:
-    target_post_no = _normalize_img_post_no(reply.get("post_no"))
-    target_number = int(reply.get("number") or 0)
-    for index, post in enumerate(posts):
-        post_post_no = _normalize_img_post_no(post.get("post_no"))
-        post_number = int(post.get("number") or 0)
-        if target_post_no and post_post_no and post_post_no == target_post_no:
-            return index
-        if target_number > 0 and post_number == target_number:
-            return index
-    return len(posts)
-
-
-def find_img_thread_quoted_posts(
-    thread: dict[str, Any],
-    reply: dict[str, Any],
-    *,
-    max_targets: int = 2,
-) -> list[dict[str, Any]]:
-    """レス本文の > 行から、直接引用している元レス候補を新しい順に返す。"""
-    if max_targets <= 0:
-        return []
-
-    quote_line_items = _extract_img_quote_line_items(reply.get("text") or "")
-    if not quote_line_items:
-        return []
-    quote_depths: dict[str, int] = {}
-    for depth, line in quote_line_items:
-        normalized = _normalize_img_compare_line(line)
-        if not normalized:
-            continue
-        previous_depth = quote_depths.get(normalized)
-        if previous_depth is None or depth < previous_depth:
-            quote_depths[normalized] = depth
-    quote_lines = set(quote_depths.keys())
-
-    posts = _iter_img_thread_posts(thread)
-    cutoff_index = _find_img_thread_post_cutoff_index(posts, reply)
-    candidates: list[dict[str, Any]] = []
-    for index, post in enumerate(posts[:cutoff_index]):
-        body_lines = _dedupe_img_lines(_extract_img_post_body_lines(post.get("text") or ""))
-        matched_lines: list[str] = []
-        matched_depths: list[int] = []
-        for line in body_lines:
-            if len(line) < 2:
-                continue
-            if line in quote_depths:
-                matched_lines.append(line)
-                matched_depths.append(int(quote_depths[line]))
-                continue
-            partial_depths = [
-                depth
-                for q_line, depth in quote_depths.items()
-                if len(q_line) >= 4 and (q_line in line or (len(line) >= 4 and line in q_line))
-            ]
-            if partial_depths:
-                matched_lines.append(line)
-                matched_depths.append(min(partial_depths))
-        if not matched_lines:
-            continue
-        matched_chars = sum(len(line) for line in matched_lines)
-        match_ratio = matched_chars / max(sum(len(line) for line in body_lines), 1)
-        nearest_quote_depth = min(matched_depths) if matched_depths else 99
-        candidates.append({
-            "post_no": _normalize_img_post_no(post.get("post_no")),
-            "number": int(post.get("number") or 0),
-            "text": str(post.get("text") or "").strip(),
-            "is_op": bool(post.get("is_op")),
-            "matched_lines": matched_lines,
-            "match_ratio": match_ratio,
-            "match_chars": matched_chars,
-            "nearest_quote_depth": nearest_quote_depth,
-            "_sort_index": index,
-        })
-
-    candidates.sort(
-        key=lambda item: (
-            int(item.get("nearest_quote_depth") or 99),
-            -int(item.get("_sort_index") or 0),
-            -len(list(item.get("matched_lines") or [])),
-            -int(item.get("match_chars") or 0),
-            float(item.get("match_ratio") or 0.0),
-        ),
-    )
-
-    results: list[dict[str, Any]] = []
-    seen_post_numbers: set[str] = set()
-    for candidate in candidates:
-        post_no = _normalize_img_post_no(candidate.get("post_no"))
-        if post_no and post_no in seen_post_numbers:
-            continue
-        if post_no:
-            seen_post_numbers.add(post_no)
-        candidate.pop("_sort_index", None)
-        results.append(candidate)
-        if len(results) >= max_targets:
-            break
-    return results
 
 
 try:
@@ -1016,4 +852,17 @@ def build_hutaba_post_emotion_prompt(
         f"その感情になった具体的な理由（reason）を『ふたば({srv})』での具体的な話題・やり取りの内容に踏み込んで、定型文を使わずに1文（25〜70文字程度、句点『。』終わり）で作文してください。",
     ])
     return "\n".join(blocks)
+
+
+# 循環インポート防止: front.hutaba/__init__.py -> img2chan -> 20_post_text.py が
+# 本モジュールの公開関数を参照するため、全関数定義完了後に front.hutaba.utils を import する（規則94）。
+if not TYPE_CHECKING:
+    from front.hutaba.utils import (  # noqa: E402
+        _extract_img_post_body_lines,
+        _extract_img_quote_line_items,
+        _find_img_thread_post_cutoff_index,
+        _iter_img_thread_posts,
+        _normalize_img_post_no,
+        find_img_thread_quoted_posts,
+    )
 

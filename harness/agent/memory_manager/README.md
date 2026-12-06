@@ -45,6 +45,7 @@ harness/agent/
 │   │   ├── __init__.py            # Storageレイヤー公開
 │   │   ├── base.py                # コネクションリース、DDL、マイグレーション、sqlite-vecロード
 │   │   ├── core_store.py          # 長期記憶CRUD、ベクトル類似度検索、全文検索
+│   │   ├── harness_evolution.py   # Harness² オーバーレイ版管理・経験ライブラリ・リプレイケース永続化
 │   │   ├── interactions.py        # 会話ログ、発言履歴、短期バッファ
 │   │   ├── profiles.py            # ユーザー・習慣・関心事・信念・エピソード・未来プロンプト
 │   │   └── learning.py            # 学習データ・会話ペア・フィードバック
@@ -114,3 +115,8 @@ harness/agent/
     - `_classify_memory_provenance` による決定的な出所分類と、`_is_bot_only_ungrounded_fact_claim` による Bot 単独主張（固有名詞・数値・出典主張等）の `fact` 記憶化を遮断。Bot自身の創作・未確認発言が次回以降「確かな事実」として固定化される問題を防止。
     - `retriever.py` の `_format_memory_line` により、プロンプト注入時に記憶の出所帰属句（`出所: {source_speaker}さんの発言` / `出所: コイト自身の発言のみ・未確認` / `出所: 不明`）を付与。
     - `summarizer.py` のチャンネル要約プロンプトにおいて、「冗談だった」「後で否定された」「誰かの推測だった」という限定詞の保持と、別々の発言断片（数値と作品名など）の勝手な結合を禁止。
+18. **Harness² 進化基盤ストレージ（`storage/harness_evolution.py`）**:
+    - 以下の 3 テーブルを `storage/base.py` の DDL に追加し、`_MemoryHarnessEvolutionMixin` 経由で `MemoryStore` に統合：
+      - `harness_overlays`: persona ごとのオーバーレイ版管理（連番 `version`、`candidate`/`canary`/`active`/`rolled_back`/`rejected`/`superseded` の原子的切替、`canary` 優先取得、メトリクスのトップレベルパッチ更新）。
+      - `harness_experiences`: 帰属分析付き経験ライブラリ（`helped`/`hurt`/`no_effect`/`confounded`、`high`/`medium`/`low`、`domain`/`verdicts` フィルタ検索）。
+      - `harness_replay_cases`: Probe 用の軽量リプレイ入力スナップショット（`negative`/`positive`、`user_text`/`bot_reply` 最大 500 字・`context_lines` 末尾 8 行各 240 字の切り詰め保護、保持日数超過パージ）。

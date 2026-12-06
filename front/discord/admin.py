@@ -554,7 +554,7 @@ class OllamaChatAdminMixin(_AdminBase):
         prefix_tag = f"【{bot_disp_name}】"
 
         # サブコマンドの判定 (parts[1] が target 名の場合も考慮)
-        valid_subcommands = {"start", "stop", "status", "next", "next_reply", "force_reply", "max", "reply"}
+        valid_subcommands = {"start", "stop", "status", "next", "next_reply", "force_reply", "max", "reply", "harness"}
         found_subcommand = None
         for p in parts[1:]:
             p_lower = p.lower()
@@ -613,6 +613,14 @@ class OllamaChatAdminMixin(_AdminBase):
                 msg = f"🟢 **{prefix_tag} Botは現在稼働中です。**\n通常の会話、ゲーム、自発発言等を受け付けています。"
             else:
                 msg = f"🔴 **{prefix_tag} Botは現在停止中です（スタンバイ状態）。**\n管理者が再開するまでAI返信や自発発言は行われません。"
+            await message.reply(msg, mention_author=False)
+            return True
+
+        if subcommand == "harness":
+            from front.discord.harness_admin import handle_harness_admin_command
+            h_idx = next((i for i, p in enumerate(parts) if p.lower() == "harness"), 1)
+            h_args = [p for p in parts[h_idx + 1 :] if p.lower() not in known_targets]
+            msg = await handle_harness_admin_command(self, message, h_args, prefix_tag=prefix_tag)
             await message.reply(msg, mention_author=False)
             return True
 

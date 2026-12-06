@@ -581,6 +581,17 @@
 - **自己名呼びかけ除去 (`monitor/img2chan_reply_guards.py`):** `_sanitize_hutaba_reply_text` で Bot 自身の名前への呼びかけ（非引用行の行頭 `{name}[、，！!]` および文末記号 `[。！？]` 直後の `{name}[、，]`）を決定的に除去する（除去後に非引用本文が空になる場合は fail-open）。無効化は `HUTABA_SELF_NAME_VOCATIVE_GUARD_ENABLED`（既定 `True`）、除去時ログマーカーは `[hutaba] self-name vocative stripped`。
 - **動画添付への注意注入 (`_generate_hutaba_reply`):** 対象レス（`target_reply`）に `_has_hutaba_unsupported_media` で動画ファイルが検知された場合、動画は再生・視聴できず対象レス本文への感想に留めるよう固定注意文を `channel_summary` へ注入する（静止画有無とは独立）。無効化は `HUTABA_VIDEO_CAUTION_ENABLED`（既定 `True`）、注入時ログマーカーは `[hutaba] video caution note injected`。
 
+### 65. img2chan_posting の img2chan_posting_parts への段階分割（§178）
+- 項目65: img2chan_posting の分割は、img2chan_posting_parts の Mixin 群を _Img2chanPostingMixin の基底へ段階的に配線し、本体側の重複定義を除去して完遂する。公開名と利用側（img2chan.py / img2chan_state.py）は無変更に保つ。モジュールレベル関数は、定義を parts 側へ寄せ、名前は img2chan_posting からの再エクスポートで維持する。deps.py の Protocol 宣言は編集しない。
+
+### 66. 引用レス探索の一群を front.hutaba.utils へ集約（§187）
+- 項目66: 引用レス探索の一群（find_img_thread_quoted_posts とその私的ヘルパー7関数）は front.hutaba.utils が正である。parts（img2channet_parts）や board 側（board_prompts）に複製を作らないこと。修正は utils 側で行う。
+
+### 67. 短文の感想への返信ヒント注入と投稿前否認ガード（§193）
+- **短文感想ヒント注入 (`img2chan_posting_parts/reaction_reply_guard.py` / `img2chan_posting.py`):** 対象が省略された短い感想・相槌への返しは、対象を直前の場面から補って共感で返すこと。判定と注入文の正は §191（`prompt_parser` 規則96 の `harness/agent/prompt_parser/prompt_manager/reaction_reply_hint.py`: `should_apply_reaction_reply_hint` / `build_reaction_reply_hint_block`）であり Discord と共有する（ふたば側で判定や文面を再実装しない）。共通ゲートは `REACTION_REPLY_HINT_ENABLED`（既定 `True`）、発火ログは `[REACTION_HINT]`（`surface=hutaba`・板/スレ識別子・`text_len` のみ、全文は残さない）。例外時は fail-open。
+- **投稿前否認ガード (`img2chan_posting_parts/text_guards.py`, `img2chan_posting_parts/reaction_reply_guard.py`):** 対象レスが §191 判定に該当し、生成された返信が理解否認・説明要求パターンに一致した場合は、既存の `_build_img2chan_followup_retry_prompt`（`policy_mixin.py`）に §191 の注記を添えた再試行プロンプトで**最大1回**だけ再生成する（再生成結果にも既存検査を通常適用）。再生成後も否認が残る場合は、ふたばの返信は相手が返信を待つ性質のものではなく否認文を投稿するより返信が1件欠ける方が害が小さいという判断に基づき投稿せず破棄する（スレ監視は通常継続）。ゲートは `HUTABA_DENIAL_GUARD_ENABLED`（既定 `True`）、ログは `[HUTABA_DENIAL_GUARD]`（`outcome=regenerated` / `outcome=dropped` を区別、対象外時は出さない）。検出・再生成準備の例外時は fail-open。
+- **否認パターン相互参照:** 否認パターン集合（`REACTION_DENIAL_PATTERNS` / `find_reaction_denial_reason` / `is_reaction_denial_reply`）は、段階0-d の判断（§192 未実施および `front.discord` 直接 import 禁止・依存引き込み回避）により `img2chan_posting_parts/text_guards.py` と `front/discord` 節89（§192）の双方に置く同一パターン集合の複製である。片方を変更したら必ず他方も見直すこと。回帰テスト: `front/hutaba/tests/test_hutaba_reaction_reply.py`。
+
 ---
 
 ## 🚫 境界条件と禁止事項（最重要）
@@ -597,6 +608,8 @@
    - `*.2chan.net` との HTTP / MCP 通信では Shift_JIS (`cp932`, `errors="replace"`) デコード、タイムアウト捕捉、および投稿文字列サニタイズ（禁止表現・外部招待URL遮断）を徹底すること。
 6. **【公開・デプロイスクリプトとの同期義務（項目166）】**:
    - ディレクトリ構造変更や新規共通モジュール追加時は、`customize_for_github.py` の `allowed_items`、`mypy.ini`、`pytest.ini`、`discord-ai-bot.code-workspace` の同期漏れがないか確認すること。
+7. **【`front/hutaba/__init__.py` の PEP 562 遅延インポート維持（循環インポート防止）】**:
+   - `front/hutaba/__init__.py` は、`board_prompts.py` 等から純粋ユーティリティ `front.hutaba.utils` を import した際の循環インポートを防止するため、PEP 562（`__getattr__` / `__dir__` および `TYPE_CHECKING`）による遅延エクスポートを維持すること。トップレベルで `front.hutaba.client.img2chan` 等を eager import してはならない。
 
 ---
 

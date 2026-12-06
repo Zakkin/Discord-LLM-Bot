@@ -408,6 +408,24 @@
 90. **第3段階 振り返り教訓の共有読み取りと Discord 返信プロンプト注入（§162）**:
     - 第3段階として、台帳（`bot_activities`）の教訓（`kind="lesson"`）を共有モジュール `prompt_manager/lessons.py`（`fetch_active_lessons` / `build_lessons_block`）で読み取り、Discord 返信プロンプト（`prompt_manager/builder.py`）へブロック注入すること（`builder.py` は巨大ファイルのため新規関数・クラスを足さず import と注入の最小変更に留める）。
     - 対象 `scope`（Discord 返信は `"discord_reply"`）かつ `LESSONS_MAX_AGE_DAYS`（既定 30）日以内の教訓を新しい順に最大 `LESSONS_INJECT_MAX_ITEMS`（既定 5）件取得し、`avoid`（「・避ける: 」）先行・`prefer`（「・心がける: 」）後続（各グループ内は新しい順）で `LESSONS_BLOCK_MAX_CHARS`（既定 600）字以内（超過時は教訓を丸ごと落とし途中で切らない）に組み立てる。壊れた JSON や空教訓は読み飛ばし、すべての例外は fail-open とする。教訓がなければプロンプトは不変。無効化は `LESSONS_INJECT_ENABLED`（既定 True）。回帰テスト: `tests/test_lessons.py`。
+91. **builder.py の builder_parts パッケージへの段階分割（§177）**:
+    - `builder.py` の分割は `builder_parts` パッケージへの純粋な配置換えとして段階的に行う。`builder.py` は移動した公開名をすべて再エクスポートし、輸入側（`prompt_manager/__init__.py` 等）を無変更に保つ。`builder_parts` のモジュールから `builder` を import してはならない（循環 import の禁止）。`_build_user_prompt` 本体の分解は本規則の対象外であり、別途扱う。
+92. **analyzer.py の analyzer_parts への段階分割（§180）**:
+    - 巨大ファイル `analyzer.py`（115,325バイト / 2,282行）の検出系・意図推定・記憶選択・MCPルーティングの各関数は、`prompt_manager/analyzer_parts/` パッケージ（`detectors` / `intent` / `memory_selection` / `mcp_routing`）へ段階的に配置換えし、`analyzer.py` は移した名前を全て再エクスポートして利用側（`prompt_manager/__init__.py` と `builder.py`）を無変更に保つ。parts 側から `analyzer` を import する循環は禁止し、共有名（`_EXTERNAL_URL_RE` 等）の帰属は detectors を正とする。`_analyze_pre_reply_context` 本体は当面 `analyzer.py` に残す（本体が約58KB前後で50KBをやや超えるのはこの関数の保持による）。
+94. **規則94: 引用レス探索の一群の正本統一（§188）**:
+    - 規則94: 引用レス探索の一群（find_img_thread_quoted_posts とその私的ヘルパー7関数）は front.hutaba.utils が正である。board_prompts 側に複製を作らず、import して使うこと。修正は utils 側で行う。
+    - `board_prompts.py` における `front.hutaba.utils` からの実行時 import は循環インポート防止のため必ず全関数定義完了後のファイル末尾（`if not TYPE_CHECKING:` ブロック）に配置し、トップレベルは `if TYPE_CHECKING:` のみとすること（回帰テスト: `tests/test_board_prompts.py`）。
+95. ISO 日時解釈の正は lib/date_utils（§189）:
+    - ISO 形式の日時文字列の解釈は lib/date_utils.py の parse_iso_datetime（naive は UTC とみなし、失敗時は None）／parse_iso_timestamp（失敗時は 0.0）を使うこと。prompt_parser 内に同等品を複製しない。
+    - front/discord/research_followup.py の _parse_iso_datetime は JST 変換という別意味であり、この規則の対象外。
+96. **短文の感想・相槌への返信ヒント注入（§191）**:
+    - 短文の感想・相槌（対象が省略された一言）への返信は、対象を直前の場面から補って共感で返すこと。理解否認（「何に？」「伝わってこない」等）や説明要求で返さないこと。
+    - 判定と注入文の正は `prompt_manager/reaction_reply_hint.py` モジュール（`should_apply_reaction_reply_hint` と `REACTION_REPLY_HINT_BLOCK`）であり、§192（`front/discord` の生成後ガード）および §193（`front/hutaba` の配線と投稿前ガード）もこれを参照すること。
+    - ゲートは `REACTION_REPLY_HINT_ENABLED`（既定 `True`、`builder.py` で `cfg_bool` 読み取り・fail-open）。回帰テスト: `tests/test_reaction_reply_hint.py`。
+97. **Harness² 宣言的オーバーレイ注入（`overlay_injector.py`）**:
+    - アクティブなハーネスオーバーレイ（Guardrails / Tool Guidance / On-demand Skills / Inspector Hints）の TTL キャッシュ取得およびプロンプト注入ブロック整形は兄弟モジュール `prompt_manager/overlay_injector.py`（`is_harness_overlay_enabled`, `clear_overlay_cache`, `get_cached_overlay_snapshot`, `fetch_active_overlay`, `render_overlay_prompt_blocks`）へ集約し、巨大ファイルである `prompt_manager/builder.py` には import と最小限の呼び出し配線（および `working_ctx` への `active_overlay_version` / `fired_skill_ids` 記録）のみを置くこと。
+    - `fetch_active_overlay` はモジュールレベル TTL キャッシュ（既定 `HARNESS_OVERLAY_CACHE_TTL_SEC=60` 秒）を使用し、`HARNESS_OVERLAY_ENABLED`（既定 `True`）が無効・メソッド未定義・例外送出・アクティブオーバーレイ未存在時はすべて fail-open（`None`）で従来プロンプトを 1 文字も変更しないこと。
+    - `render_overlay_prompt_blocks` は `harness.agent.overlay.match_overlay_skills` を優先使用し（import 不可時は内蔵フォールバックマッチャーで同等動作）、現在ターンの `scope`・`user_text`・`context_text`・`intent_tags` に一致する On-demand Skill を最大 3 件選択する。`combined_reply_block` が `HARNESS_OVERLAY_MAX_PROMPT_CHARS`（既定 `700`）を超える場合はスキル行単位で丸ごとドロップし途中で切らないこと。また `builder_parts/trimming.py` では `【ハーネス補助方針】` / `【状況別スキル】` を段階 2 トリミング対象として保護セクションより先に削減可能とすること。回帰テスト: `tests/test_overlay_injector.py`。
 
 
 ---

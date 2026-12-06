@@ -681,6 +681,69 @@ class _MemoryStoreBase:
             ON bbs_slangs(category)
             """)
 
+            await cur.execute("""
+            CREATE TABLE IF NOT EXISTS harness_overlays (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'candidate',
+                parent_version INTEGER,
+                overlay_json TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                activated_at TEXT,
+                updated_at TEXT NOT NULL,
+                UNIQUE(persona, version)
+            )
+            """)
+            await cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_harness_overlays_persona_status
+            ON harness_overlays(persona, status, version DESC)
+            """)
+
+            await cur.execute("""
+            CREATE TABLE IF NOT EXISTS harness_experiences (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona TEXT NOT NULL,
+                domain TEXT NOT NULL,
+                overlay_version INTEGER,
+                cue TEXT NOT NULL,
+                component TEXT NOT NULL,
+                lesson TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                evidence TEXT NOT NULL,
+                confidence TEXT NOT NULL DEFAULT 'medium',
+                created_at TEXT NOT NULL
+            )
+            """)
+            await cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_harness_experiences_persona_domain
+            ON harness_experiences(persona, domain, created_at DESC)
+            """)
+
+            await cur.execute("""
+            CREATE TABLE IF NOT EXISTS harness_replay_cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona TEXT NOT NULL,
+                front TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                label TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                user_text TEXT NOT NULL,
+                context_json TEXT NOT NULL DEFAULT '[]',
+                bot_reply TEXT NOT NULL DEFAULT '',
+                outcome_detail_json TEXT NOT NULL DEFAULT '{}',
+                overlay_version INTEGER,
+                fired_skill_ids_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            )
+            """)
+            await cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_harness_replay_cases_scope_label
+            ON harness_replay_cases(persona, scope, label, created_at DESC)
+            """)
+
             await conn.commit()
         finally:
             await conn.close()

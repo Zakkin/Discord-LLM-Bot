@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from lib.date_utils import parse_iso_datetime
 from ollama_bot.common.config_helpers import cfg, cfg_bool
 
 log = logging.getLogger("harness.agent.prompt_manager.discussed_topics")
@@ -94,20 +95,6 @@ def topic_overlap(terms_a: Iterable[str], terms_b: Iterable[str]) -> float:
     return len(set_a & set_b) / min(len(set_a), len(set_b))
 
 
-def _parse_iso_datetime(value: Any) -> datetime | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
 def _entry_terms(entry: Mapping[str, Any]) -> set[str]:
     existing = entry.get("terms")
     if isinstance(existing, set):
@@ -128,7 +115,7 @@ def _sort_entries_newest_first(entries: Sequence[Mapping[str, Any]]) -> list[dic
     for idx, row in enumerate(entries):
         if not isinstance(row, Mapping):
             continue
-        dt = _parse_iso_datetime(row.get("created_at"))
+        dt = parse_iso_datetime(row.get("created_at"))
         if dt is not None:
             indexed.append((0, -dt.timestamp(), idx, dict(row)))
         else:
@@ -210,7 +197,7 @@ def _format_block_header(window_hours: float) -> str:
 
 
 def _format_short_timestamp(value: Any) -> str:
-    dt = _parse_iso_datetime(value)
+    dt = parse_iso_datetime(value)
     if dt is not None:
         return dt.strftime("%m-%d %H:%M")
     raw = str(value or "").strip()

@@ -6,8 +6,8 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 - `main.py` / `cog.py`: Discord Bot エントリポイントと `OllamaChatCog`
 - `adapter.py`: `DiscordAdapter`（`discord.Message` ⇄ `FrontEvent` / `AgentTask`）
 - `events.py` / `research_events.py`: イベント受信・調査連携・バックグラウンドタスク起動管理（感情減衰・習慣学習・定期内省・ふたば自発巡回 `_img2chan_proactive_post_task` 等）
-- `reply/`: 返信分類・通常返信・割り込み返信生成・ユーザー返信最優先譲歩（`_yield_to_user_replies`）
-- `admin.py`: Bot稼働制御（`/bot`, `/bot_next_reply`）およびスラング辞書管理（`/slang`）
+- `reply/`: 返信分類・通常返信・割り込み返信生成・ユーザー返信最優先譲歩（`_yield_to_user_replies`）・Harness² ランタイム接続（`harness_runtime.py`）
+- `admin.py` / `harness_admin.py`: Bot稼働制御（`/bot`, `/bot_next_reply`, `!bot`）、Harness² 管理コマンド（`!bot harness`）、スラング辞書管理（`/slang`）
 - `commands/`: 歌唱・20の扉・ウミガメのスープ・画像検索
 - `lifecycle/`: モデル呼び出し・調査ライフサイクル
 - `common/` / `utils.py`: Discord メッセージ・メディア・Bot 識別ヘルパー
@@ -22,6 +22,12 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 - **`/image_search` / アプリメニュー「画像検索」**:
   - 指定された添付画像、画像URL、またはチャンネル直近履歴（過去10件）/右クリック対象メッセージから画像URLを検出し、画像検索（Google Lens等）で調査した結果をEmbedで表示。
   - 検索結果Embedのフッターは特定キャラ名直書きではなく、設定（`OLLAMA_BOT_DISPLAY_NAME` / `BOT_FIRST_PERSON`）を動的に反映（例: `{名前}画像調査システム`、未設定時は `"画像調査システム"`）。
+- **`!bot harness status|diff|approve|rollback|experiences`**:
+  - `status`（既定）: 現行 `active` / `canary` / 最新 `candidate` オーバーレイ版・コンポーネント数・直近経験件数を表示
+  - `diff [version]`: 指定版（省略時は最新 `candidate` → `canary`）と `active` の差分を表示（`diff_overlays` 利用、未導入時はキー別件数比較へフォールバック）
+  - `approve [version] [--force]`: 管理者専用。`candidate` 版を `canary`（`--force` で `active`）へ昇格しオーバーレイキャッシュをクリア
+  - `rollback`: 管理者専用。現行 `canary` / `active` を `rolled_back` にして親版へ復元（親なしは初期ベースへ復帰）＋キャッシュクリア
+  - `experiences`: 直近 5 件の Harness² 経験（`verdict`, `domain`, `component`, `cue`, `lesson`）を表示
 - **歌唱・ゲーム**: `/sing`（歌唱）, `/twenty_doors`（20の扉）, `/umigame`（ウミガメのスープ）
 
 ## 自律タスク・優先度連携
@@ -177,4 +183,14 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
   - `REPLY_HUMAN_OVERLAP_GUARD_ENABLED`（既定 `True`）有効時、`run_semantic_send_gate` 内で `find_repeated_reply_sentence` を用いて候補本文と他参加者の直近発言を文単位で照合。語尾だけを変えた繰り返し等を検知した場合は `human_sentence_overlap` を理由に再生成を実行。
 - **長文エッセイガード (`overlong_essay`)**:
   - `REPLY_OVERLONG_GUARD_ENABLED`（既定 `True`）有効時、候補本文が `REPLY_OVERLONG_GUARD_MAX_SENTENCES`（既定 `8`）文以上かつ `REPLY_OVERLONG_GUARD_MIN_CHARS`（既定 `500`）文字以上の場合を長文エッセイとみなして `overlong_essay` を理由に再生成を実行。再生成でも解消しない場合・予算超過時は既存の §87／§104 着地ラダーに従う。
+- **短文の感想への理解否認応答ガード (`reply_denial_guard.py`, §192 / 節89)**:
+  - `DENIAL_REPLY_GUARD_ENABLED`（既定 `True`）有効時、通常返信経路（`normal` / `reply`）で §191（`reaction_reply_hint.should_apply_reaction_reply_hint`）が短文の感想と判定した入力に対し、`contains_denial_reply_pattern` が理解否認・説明要求表現を検出した場合、§191 のヒントを含む再考注記を付けて1回だけ再生成する。再生成後も否認が残る場合やターン予算超過時は元の文をそのまま送る（fail-open、ログマーカー `[DENIAL_GUARD]`）。
+
+## Harness² ランタイム接続（リプレイ収集・宣言的フック / 節90）(`reply/harness_runtime.py`, `harness_admin.py`)
+- **リプレイケース収集 (`capture_discord_replay_case`)**:
+  - `HARNESS_REPLAY_CAPTURE_ENABLED`（既定 `True`）および `ACTIVITY_LOG_ENABLED`（既定 `True`）有効時、送信ゲートの事故（`gate_incident` → `negative`）・意味検査通過（`gate_pass` → `positive`）および `record_reply_feedback`（`target_text` 非空かつ負信号 → `negative`、`positive` のみ → `positive`）の結果を `memory_store.add_harness_replay_case` へ fail-open で保存（`runtime.working_context` または `overlay_injector` キャッシュから `overlay_version` / `fired_skill_ids` を付与）。
+- **宣言的フック接続 (`register_discord_overlay_hook`)**:
+  - `REPLY_PRE_SEND` へ `overlay_declarative_hooks`（`order=120`、`allow_block=False`、同期キャッシュ参照のみ・DB I/O なし）を fail-open で登録。
+- **管理コマンド (`harness_admin.py`, `admin.py`)**:
+  - `!bot harness` テキストコマンドから `status` / `diff` / `approve` / `rollback` / `experiences` を実行可能（変更系操作は `is_bot_admin_user` による管理者限定）。
 

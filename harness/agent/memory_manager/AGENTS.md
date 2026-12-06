@@ -33,11 +33,25 @@
    - `bot_activities` テーブルによる、Discord / ふたば / X 等の全フロントにおけるBotの体験・行動（発言・投稿・リアクション・閲覧等）の横断記録（`add_bot_activity`）。
    - フロント（`fronts`）や行動種別（`kinds`）、期間（`since`, `until`）を指定した横断検索API（`search_bot_activities`）。
    - 保持期間（`retention_days`、デフォルト180日）超過レコードの安全なパージ（`purge_bot_activities`）。
+
+   bot_activities の detail（JSON）は update_bot_activity_detail(activity_id, detail_patch) で部分更新できる。現在の detail を dict として読み、patch をトップレベルでマージして書き戻す。マージ結果が800字を超える場合は切り捨てず、書き込まずに失敗（False）を返す。これは add_bot_activity の800字切り捨てとは扱いが異なる（切り捨てると JSON が壊れて解釈不能になるため）。detail が解釈できない行・存在しない id では書き込まず False を返す。
+
 10. **記憶の出所（provenance）記録・帰属表示とBot単独主張の事実昇格防止**:
    - `memories` テーブルの出所カラム（`source_kind`, `source_speaker`, `source_quote`）による出所永続化。
    - `extractor.py` の `_classify_memory_provenance` による決定的な出所分類（`human`, `bot_only`, `mixed`, `unknown`）と、`_is_bot_only_ungrounded_fact_claim` による Bot 単独主張（固有名詞・数値・出典等）の `fact` 昇格遮断。
    - `retriever.py` の `_format_memory_line` における帰属句表示（`出所: {source_speaker}さんの発言` / `出所: コイト自身の発言のみ・未確認` / `出所: 不明`）。
    - `summarizer.py` のチャンネル要約における限定詞保持（「冗談だった」「後で否定された」等）および別出所断片の結合禁止。
+11. **Harness² 進化基盤ストレージ（`harness_overlays`, `harness_experiences`, `harness_replay_cases` / `storage/harness_evolution.py`）**:
+   - `_MemoryHarnessEvolutionMixin`（`storage/harness_evolution.py`）により、`harness/agent/overlay.py` に依存せず純粋な `dict[str, Any]` / JSON として Harness² の自己改善データを永続化する。
+   - **オーバーレイ版管理とトランザクション切替（`harness_overlays`）**:
+     - `save_harness_overlay` は同一トランザクション内で persona 単位の連番 `version`（`1..N`）を採番して保存する。
+     - `status` 許可値は `{"candidate", "canary", "active", "rolled_back", "rejected", "superseded"}`。`save_harness_overlay` / `update_harness_overlay_status` で `status == "active"` とする場合は同一 persona の他 `active` 行を、`status == "canary"` とする場合は他 `canary` 行を同一トランザクション内で `superseded` へ更新し、対象行の `activated_at` を現在 UTC ISO 時刻で更新する。`metrics_patch` 指定時は既存 `metrics_json` にトップレベルマージする。
+     - `get_active_harness_overlay` は `canary` の最新を最優先し、無ければ `active` の最新を返す（無ければ `None`）。`get_harness_overlay_by_version` / `list_harness_overlays`（`version DESC`）を提供する。
+   - **経験ライブラリ（`harness_experiences`）**:
+     - `add_harness_experience` / `list_harness_experiences`（`created_at DESC, id DESC`）により帰属分析付き経験を管理。`verdict` は `{"helped", "hurt", "no_effect", "confounded"}`、`confidence` は `{"high", "medium", "low"}` を検証する。
+   - **リプレイケース保存・パージ（`harness_replay_cases`）**:
+     - `add_harness_replay_case`（`label` は `{"negative", "positive"}`）は DB 肥大化防止のため `user_text` 500 字、`bot_reply` 500 字、`context_lines` 末尾 8 行・各 240 字以内に切り詰めて保存する。
+     - `list_harness_replay_cases`（`scope` / `label` / `since` フィルタ、`created_at DESC, id DESC`）および `purge_harness_replay_cases`（既定 30 日保持・UTC 基準パージ）を提供する。
 
 ---
 

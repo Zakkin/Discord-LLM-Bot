@@ -13,6 +13,7 @@ from .base import (
     utcnow_iso,
 )
 from .core_store import _MemoryCoreMixin
+from .harness_evolution import _MemoryHarnessEvolutionMixin
 from .interactions import _MemoryInteractionsMixin
 from .learning import _MemoryLearningMixin
 from .profiles import _MemoryProfilesMixin
@@ -22,6 +23,7 @@ __all__ = [
     "_ConnectionLease",
     "_MemoryStoreBase",
     "_MemoryCoreMixin",
+    "_MemoryHarnessEvolutionMixin",
     "_MemoryInteractionsMixin",
     "_MemoryLearningMixin",
     "_MemoryProfilesMixin",

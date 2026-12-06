@@ -14,22 +14,28 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from lib.date_utils import parse_iso_datetime
 from ollama_bot.common.config_helpers import cfg, cfg_bool
 
 log = logging.getLogger("harness.agent.prompt_manager.lessons")
 
 LESSON_KIND = "lesson"
+LESSON_STATUS_ACTIVE = "active"
+LESSON_STATUS_RETIRED = "retired"
 VALID_SCOPES: frozenset[str] = frozenset({"discord_reply", "hutaba_post"})
 VALID_POLARITIES: frozenset[str] = frozenset({"avoid", "prefer"})
 
 DEFAULT_LESSONS_INJECT_ENABLED = True
+DEFAULT_LESSONS_INJECTION_RECORD_ENABLED = True
 DEFAULT_LESSONS_INJECT_MAX_ITEMS = 5
 DEFAULT_LESSONS_MAX_AGE_DAYS = 30
+DEFAULT_LESSON_LIFECYCLE_MAX_AGE_DAYS = 90
 DEFAULT_LESSONS_BLOCK_MAX_CHARS = 600
 
 LESSONS_BLOCK_HEADER = "【最近の振り返りからの教訓】"
 PREFIX_AVOID = "・避ける: "
 PREFIX_PREFER = "・心がける: "
+
 
 def is_lessons_inject_enabled() -> bool:
     """教訓ブロック注入の全体有効フラグ（LESSONS_INJECT_ENABLED）を返す。"""
@@ -37,6 +43,14 @@ def is_lessons_inject_enabled() -> bool:
         return bool(cfg_bool("LESSONS_INJECT_ENABLED", DEFAULT_LESSONS_INJECT_ENABLED))
     except Exception:
         return DEFAULT_LESSONS_INJECT_ENABLED
+
+
+def is_lessons_injection_record_enabled() -> bool:
+    """教訓注入記録とライフサイクル年齢延長の有効フラグ（LESSONS_INJECTION_RECORD_ENABLED）を返す。"""
+    try:
+        return bool(cfg_bool("LESSONS_INJECTION_RECORD_ENABLED", DEFAULT_LESSONS_INJECTION_RECORD_ENABLED))
+    except Exception:
+        return DEFAULT_LESSONS_INJECTION_RECORD_ENABLED
 
 
 def _resolve_max_items(max_items: int | None) -> int:
@@ -55,6 +69,18 @@ def _resolve_max_age_days(max_age_days: int | None) -> int:
         return DEFAULT_LESSONS_MAX_AGE_DAYS
 
 
+def _resolve_lifecycle_max_age_days(lifecycle_max_age_days: int | None = None) -> int:
+    raw = (
+        cfg("LESSON_LIFECYCLE_MAX_AGE_DAYS", DEFAULT_LESSON_LIFECYCLE_MAX_AGE_DAYS)
+        if lifecycle_max_age_days is None
+        else lifecycle_max_age_days
+    )
+    try:
+        return max(int(raw), 0)
+    except (TypeError, ValueError):
+        return DEFAULT_LESSON_LIFECYCLE_MAX_AGE_DAYS
+
+
 def _resolve_max_chars(max_chars: int | None) -> int:
     raw = cfg("LESSONS_BLOCK_MAX_CHARS", DEFAULT_LESSONS_BLOCK_MAX_CHARS) if max_chars is None else max_chars
     try:
@@ -63,25 +89,11 @@ def _resolve_max_chars(max_chars: int | None) -> int:
         return DEFAULT_LESSONS_BLOCK_MAX_CHARS
 
 
-def _parse_iso_datetime(value: Any) -> datetime | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    normalized = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
-    try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
 def _resolve_now(now: datetime | str | None) -> datetime:
     if isinstance(now, datetime):
         return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
     if isinstance(now, str):
-        parsed = _parse_iso_datetime(now)
+        parsed = parse_iso_datetime(now)
         if parsed is not None:
             return parsed
     return datetime.now(timezone.utc)
@@ -108,6 +120,37 @@ def _normalize_lesson_text(raw: Any) -> str:
     return " ".join(raw.split())
 
 
+def _extract_lesson_id(row: Mapping[str, Any]) -> str:
+    raw_id = row.get("id")
+    if raw_id is None or isinstance(raw_id, bool):
+        return ""
+    return str(raw_id).strip()
+
+
+def _is_lesson_within_age(
+    created_dt: datetime,
+    detail: Mapping[str, Any],
+    *,
+    now: datetime,
+    max_age_days: int,
+    lifecycle_enabled: bool,
+    lifecycle_max_age_days: int,
+) -> bool:
+    base_expiry = created_dt + timedelta(days=max_age_days)
+    if not lifecycle_enabled:
+        return base_expiry >= now
+    effective_expiry = base_expiry
+    last_outcome_dt = parse_iso_datetime(detail.get("last_outcome_at"))
+    if last_outcome_dt is not None:
+        outcome_expiry = last_outcome_dt + timedelta(days=max_age_days)
+        if outcome_expiry > effective_expiry:
+            effective_expiry = outcome_expiry
+    lifecycle_cap = created_dt + timedelta(days=lifecycle_max_age_days)
+    if effective_expiry > lifecycle_cap:
+        effective_expiry = lifecycle_cap
+    return effective_expiry >= now
+
+
 async def fetch_active_lessons(
     memory_store: Any,
     *,
@@ -129,9 +172,12 @@ async def fetch_active_lessons(
         if resolved_max_items <= 0 or not target_scope:
             return []
         resolved_max_age_days = _resolve_max_age_days(max_age_days)
+        lifecycle_enabled = is_lessons_injection_record_enabled()
+        resolved_lifecycle_max_age_days = _resolve_lifecycle_max_age_days()
+        search_window_days = resolved_lifecycle_max_age_days if lifecycle_enabled else resolved_max_age_days
         resolved_now = _resolve_now(now)
-        cutoff = resolved_now - timedelta(days=resolved_max_age_days)
-        since_iso = cutoff.replace(microsecond=0).isoformat()
+        search_cutoff = resolved_now - timedelta(days=search_window_days)
+        since_iso = search_cutoff.replace(microsecond=0).isoformat()
         persona_str = str(persona or "").strip() or "default"
         fetch_limit = max(resolved_max_items * 5, 50)
 
@@ -159,6 +205,9 @@ async def fetch_active_lessons(
             detail = _parse_detail_json(row.get("detail"))
             if detail is None or str(detail.get("scope") or "").strip() != target_scope:
                 continue
+            status = str(detail.get("status") or LESSON_STATUS_ACTIVE).strip().lower() or LESSON_STATUS_ACTIVE
+            if status == LESSON_STATUS_RETIRED:
+                continue
             polarity = str(detail.get("polarity") or "").strip().lower()
             if polarity not in VALID_POLARITIES:
                 continue
@@ -166,11 +215,23 @@ async def fetch_active_lessons(
             if not text:
                 continue
             created_at_raw = str(row.get("created_at") or "").strip()
-            dt = _parse_iso_datetime(created_at_raw)
-            if dt is None or dt < cutoff:
+            dt = parse_iso_datetime(created_at_raw)
+            if dt is None or not _is_lesson_within_age(
+                dt,
+                detail,
+                now=resolved_now,
+                max_age_days=resolved_max_age_days,
+                lifecycle_enabled=lifecycle_enabled,
+                lifecycle_max_age_days=resolved_lifecycle_max_age_days,
+            ):
                 continue
+            lesson_id = _extract_lesson_id(row)
             candidates.append(
-                (-dt.timestamp(), idx, {"text": text, "polarity": polarity, "created_at": created_at_raw})
+                (
+                    -dt.timestamp(),
+                    idx,
+                    {"id": lesson_id, "text": text, "polarity": polarity, "created_at": created_at_raw},
+                )
             )
 
         candidates.sort(key=lambda item: (item[0], item[1]))
@@ -205,7 +266,7 @@ def build_lessons_block(
             text = _normalize_lesson_text(item.get("text"))
             if not text:
                 continue
-            dt = _parse_iso_datetime(item.get("created_at"))
+            dt = parse_iso_datetime(item.get("created_at"))
             sort_key = (0, -dt.timestamp(), idx) if dt is not None else (1, 0.0, idx)
             if polarity == "avoid":
                 avoid_items.append((*sort_key, f"{PREFIX_AVOID}{text}"))
