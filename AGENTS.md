@@ -66,7 +66,7 @@
 > 4. **同時並行性を担保する契約・モックの明示**: 他サブプロジェクトとの通信・連携がある場合、確定した型契約（シグネチャ）と、相手の完了を待たずに単体でテストを通すためのモック/スタブコードを具体的に提示する。
 > 5. **具体的な単体テストケースの指定**: 追加・更新すべきテストファイル名と、検証すべき入力値・期待出力（正常系および誤検知防止の境界ケース）を具体的に提示する。
 > 6. **サブプロジェクト内ドキュメント（AGENTS.md / README.md）の更新指示**: 実装や仕様変更に合わせて更新すべきサブプロジェクト内の `AGENTS.md` や `README.md`、設計ドキュメントの対象箇所および更新内容（仕様、引数、環境変数、責務の変更等）を具体的に指示する。
-> 7. **コマンド1行での検証手順**: `PYTHONPATH=mock_libs:. pytest ...` および `mypy` の実行コマンドをそのままコピー＆ペーストできる形で記載する。
+> 7. **コマンド1行での検証手順**: `PYTHONPATH=mock_libs:. pytest ...` および `mypy` に加え、LLM 応答に関わる変更では `mock_libs` を外した **実 LLM（Live LLM）問い合わせテスト** の実行手順・確認観点をそのままコピー＆ペーストできる形で記載する。
 
 > [!IMPORTANT]
 > **【重要】サブプロジェクト内ドキュメント（AGENTS.md / README.md 等）の同時更新義務**:
@@ -113,7 +113,8 @@
 - **README.md:** [機能説明、使い方、インターフェース、環境変数等の更新内容]
 
 ## 4. 検証手順
-- **単体テスト:** `PYTHONPATH=mock_libs:. pytest [関連テストファイル]`
+- **単体テスト（モック完結）:** `PYTHONPATH=mock_libs:. pytest [関連テストファイル]`
+- **実 LLM 疎通テスト（LLM 関連変更時は必須）:** `mock_libs` を外し実環境の `aiohttp` および実稼働 LLM エンドポイント（`OLLAMA_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_MIDDLE_MODEL` 等）へ実際に問い合わせて応答・パース・ガード通過を確認する（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm [対象テスト]` または実 LLM 呼び出し検証コマンド。Discord/ふたば/X への実投稿・本番 DB 変更は禁止）。接続不可時はモック結果のみで完了扱いせずエラー内容を明示報告する。
 - **型検査:** `PYTHONPATH=mock_libs:. mypy --config-file mypy.ini [サブプロジェクトパス]`
 - **ドキュメント確認:** サブプロジェクト内の `AGENTS.md` および `README.md` が最新の実装仕様と一致していることを確認
 ```
@@ -144,6 +145,23 @@
 - **ルーター入替方式:** GPU ホスト（VRAM 16GB）上で `llama-server` ルーターモード（`--models-max 1`）を稼働させ、`main-llm` と `middle-llm` を単一常駐枠で動的に入れ替えて運用する。
 - **ゲートウェイの責務:** `tools/llama_gateway` が前段でリクエストを受け、埋め込み・メディアモデル要求の Ollama 振り分け、チャット要求の直列化、およびモデル切替時の KV スロット保存・復元（KV サルベージ、fail-open）を担う。
 - **Bot 本体無変更:** Bot 本体コードには一切手を加えず、環境変数（`OLLAMA_USE_OPENAI_API=true`、`OLLAMA_BASE_URL` 等）の切り替えのみで導入・ロールバックを行う。
+
+---
+
+## 🧪 実 LLM（Live LLM）疎通テスト規約
+
+- **2 層検証の原則（モック単体テスト＋実 LLM 問い合わせテスト）:**
+  - 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）でロジック・分岐・型を決定論的に検証することに加え、**LLM 呼び出し・プロンプト・出力パース・ガード・記憶抽出・感情評価・Web 調査計画/要約・自発発話・ゲーム生成など LLM 応答に依存する変更を行った場合は、実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせるテストを実施すること**。
+  - ルート・アーキテクトが今後生成するサブプロジェクト別指示書にも、該当する場合は必ず実 LLM 疎通テストの手順と確認観点を含めること。
+- **実行時の必須設定（`mock_libs` 外し＋実モデル指定）:**
+  - `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用すること（`pytest.ini` の `pythonpath` や `tests/conftest.py` により `mock_libs` が自動挿入される場合があるため、`-o pythonpath=.` / `--noconftest` または `LIVE_LLM_TEST=1` 時の `mock_libs` 非挿入ガード・実 `aiohttp` ロード確認を徹底すること）。
+  - `config_test` のダミーモデル名（`main-model` 等）ではなく、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_CLASSIFIER_MODEL`, `OLLAMA_USE_OPENAI_API` 等）で実稼働エンドポイントと実モデルへ接続すること。
+- **既存モックテストとの分離:**
+  - 実 LLM へ接続する pytest テストを新規追加する場合は、従来のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で明示的に分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護:**
+  - 実通信の対象は LLM 推論エンドポイントのみとし、**Discord・ふたば（`*.2chan.net`）・X への実投稿や、本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**（DB を使う検証は一時 SQLite または `:memory:` を使用）。
+- **未達・失敗時の誠実な報告:**
+  - 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの合格だけで完了扱いせず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ずユーザーへ明示報告すること。
 
 ---
 

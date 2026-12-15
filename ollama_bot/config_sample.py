@@ -73,6 +73,12 @@ REPLY_GAP_THRESHOLD = int(os.environ.get("REPLY_GAP_THRESHOLD", os.environ.get("
 DIRECT_REPLY_GAP_THRESHOLD = REPLY_GAP_THRESHOLD
 # 対象メッセージからの経過時間が何秒以上なら直接返信にするか（デフォルト: 60秒 = 1分、遅延返信時のエアリプ禁止）
 REPLY_ELAPSED_SEC_THRESHOLD = float(os.environ.get("REPLY_ELAPSED_SEC_THRESHOLD", "60.0"))
+# 直前発言のすぐ真下（human_gap == 0）で直接返信へ切り替える経過時間閾値（デフォルト: 300秒 = 5分）
+REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD = float(os.environ.get("REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD", "300.0"))
+# メンション無しの Bot 返信継続かつ直下（human_gap == 0）の短文雑談で通常レスを許容するか
+DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED = os.environ.get("DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+# 上記で通常レスを許容する最大文字数（これを超える長文回答は直接返信を維持）
+DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS = int(os.environ.get("DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS", "120"))
 # 推論遅延によるステール（陳腐化）メッセージのドロップ閾値（秒）
 STALE_REPLY_ELAPSED_THRESHOLD = float(os.environ.get("STALE_REPLY_ELAPSED_THRESHOLD", "120.0"))
 # 推論遅延によるステール（陳腐化）判定の新規人間メッセージ挟まり件数
@@ -266,4 +272,13 @@ OLLAMA_WEATHER_REPLY_TEMPLATE = os.environ.get(
 #
 # 記憶DBパス (未設定時は '/var/lib/ollama-bot/memory_{config_name}.db' に自動分離)
 # MEMORY_DB_PATH = os.environ.get("MEMORY_DB_PATH", "/var/lib/ollama-bot/memory_mybot.db")
+
+
+# ==============================================================================
+# 10. ふたば（img2chan）投稿・引用使い分け設定
+# ==============================================================================
+# ふたば投稿の引用使い分けモード（"adaptive": 場面に応じて引用あり/なし使い分け、"always_quote": 旧強制引用）
+HUTABA_QUOTE_MODE = os.environ.get("HUTABA_QUOTE_MODE", "adaptive").strip().lower()
+# ふたば adaptive モードで直近末尾からの距離がこの件数未満（例: 最新レス直下）なら通常レス優先とする基準
+HUTABA_QUOTE_MIN_GAP = int(os.environ.get("HUTABA_QUOTE_MIN_GAP", "2"))
 

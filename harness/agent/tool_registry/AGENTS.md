@@ -190,6 +190,20 @@
    - 調査のクエリ計画・ページ要約は、会話継続中は §133 のレジストリを見てメインで実行する（入替回避）。無効化は `WEB_RESEARCH_MAIN_WHEN_ACTIVE_ENABLED`（既定 True）。タイムアウト値は本規則の対象外。
 43. **調査要約の劣化伝達（`summary_degraded`）規約（§160）**:
    - 調査結果 dict は `summary_degraded` を必ず含み、要約の fallback 代替時は `True` になる。`degraded` の要約に `confidence` の下限（`0.78`）は付けない。受け手はこのフラグで証拠の質を判断すること。
+44. **web_research/helpers.py の helpers_parts への段階分割と未使用関数整理（§201）**:
+   - `web_research/helpers.py` の純粋補助処理を `web_research/helpers_parts/` 配下の3モジュール（`url_and_domain.py`: 日時・URL除去・キーワード判定・HTMLクリーンアップ・URL/IP安全性・DNS解決・ノイズ/信頼ドメイン判定・ログイン壁フォールバック判定、`excerpt.py`: 用語正規化・クエリ語分割・文分割・語重み・簡易IDF・定型文判定・関連パッセージ抜粋抽出、`query_and_terms.py`: シミュレーション/ファクトチェック/画像検索/指示代名詞/数式/パズル/日常独白/挨拶/教示判定・既知語キャッシュ（`_known_term_cache`）・深掘り追従判定・文脈話者ラベル除去・クエリ構築・ルールトリガー集約/候補フィルタ補助群）へ段階分割し、`helpers.py` から全公開名・私的補助名（`_known_term_cache` 同一オブジェクト共有を含む）を再エクスポートして利用側および既存テストとの後方互換性を維持すること。また全リポジトリ0参照の `_split_text_chunks` は除去済みとする。
+   - 循環参照を防止するため、`helpers_parts/*` から `web_research.helpers` をインポートしてはならない。
+   - 既存テストの `mock.patch` 境界を保護するため、以下の4属性の呼出元は必ず `helpers.py` 本体に残留させること：
+     1. `_is_safe_public_browser_url_resolved`（`_resolve_browser_host_addresses` patch 対応）
+     2. `get_generic_term_stopwords` およびそれを呼ぶ語抽出・既知語登録系（`extract_named_term_candidates`, `extract_explicit_research_term`, `extract_quoted_terms`, `_remember_known_term`, `_remember_known_terms_from_text`, `_looks_like_specialized_unknown_term`, `_has_character_dialogue_meme`, `_looks_like_conversational_preference_followup`, `_looks_like_context_url_reference`）
+     3. `extract_core_noun_for_query_refinement`, `generate_refined_queries`
+     4. `detect_reply_research_rules`, `resolve_research_mode`, `classify_research_need`（`cfg_bool` patch 対応）
+     （また `detect_deepdive_followup` は `_xcom`・`_img_helper`・`_DEEPDIVE_CACHE_TTL_SEC` を `helpers.py` 側のモジュールグローバルから引き渡す薄いラッパ経由で `query_and_terms.detect_deepdive_followup` へ委譲すること）。
+   - 実稼働 LLM エンドポイントへの疎通確認用テストとして `tests/test_live_llm_tool_registry.py`（`@pytest.mark.live_llm` / `LIVE_LLM_TEST=1` ゲート付き、`mock_libs` 除外確認＋`_generate_browser_search_plan` / `_summarize_browser_observations` 実応答検証）を配備し、通常モックテスト時は自動スキップされる分離を維持すること。
+45. **web_research/dispatch.py の dispatch_parts への段階分割と未使用関数整理（§203）**:
+   - `web_research/dispatch.py` の純粋補助処理を `web_research/dispatch_parts/` 配下の3モジュール（`http_parsers.py`: DDG Lite / チャレンジ判定 / Bing HTML パーサ群、`source_ranking.py`: PDF判定 / ソース品質評価 / コンテンツ有無フィルタ / RRFランキング群、`query_planning.py`: 現在日時コンテキスト / 話者名クエリサニタイザ / 観察要約プロンプト構築 / 既知語キャッシュ記録群）へ段階分割し、`dispatch.py` から全移動シンボルおよび `_BingSearchHTMLParser` を再エクスポートして利用側との後方互換性を維持すること。
+   - 循環参照を防止するため、`dispatch_parts/*` から `web_research.dispatch` をインポートしてはならない。また `mock.patch` 境界保護のため、`_search_web_entries_http`・`_generate_browser_search_plan`・`_summarize_browser_observations`・`_resolve_*_model`・`_read_url_with_browser`・`_orchestrate_browser_search`・各 `*_dispatch`・`research_dispatch` は `dispatch.py` 本体に残留させること。
+   - 話者名サニタイザを AST 抽出するサブプロジェクト内単体テスト（`tests/test_query_speaker_sanitizer.py`, `tests/test_query_sanitizer_overtrim.py`）の参照先は `web_research/dispatch_parts/query_planning.py` に追随させ、`web_research/client.py` の完全未使用 `_browser_tool_rejection_reason` および `web_research/config.py` の完全未使用 `_x_search_url_template` は除去済みとする。
 
 ---
 
@@ -208,4 +222,11 @@
 - 新規コードは、同ディレクトリの兄弟モジュール（新規ファイル）、または既存の分割パッケージ（例: front/hutaba/client/img2channet_parts/）へ新設し、巨大ファイル側の変更は import と呼び出し箇所の最小限に留めること。
 - 既存コードの小規模な修正（バグ修正・文言やパラメータの変更など）はこの限りではない。
 - ファイルを新規作成した場合は、customize_for_github.py による公開エクスポートの対象に含まれているかを必ず確認すること（対象外だと公開側から静かに消える）。
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、Web 調査のクエリ計画・ページ要約・ツール呼び出しスキーマ・ゲーム補助等 LLM 応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_CLASSIFIER_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイント（および必要に応じた読み取り専用検証）に限定し、**Discord・ふたば・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。
 

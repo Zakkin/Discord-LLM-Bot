@@ -39,7 +39,7 @@ except ImportError:
     def cfg_int(name: str, default: int = 0) -> int:
         return int(default)
 
-    def cfg_persona_namespace(*args: Any, **kwargs: Any) -> str:
+    def cfg_persona_namespace(*args: Any, **kwargs: Any) -> str:  # type: ignore[misc]
         return "default"
 
 try:
@@ -55,19 +55,19 @@ try:
         sanitize_generated_reply,
     )
 except ImportError:
-    async def call_ollama_json(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    async def call_ollama_json(*args: Any, **kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
         return {}
 
-    async def call_ollama(*args: Any, **kwargs: Any) -> str:
+    async def call_ollama(*args: Any, **kwargs: Any) -> str:  # type: ignore[misc]
         return ""
 
-    def sanitize_generated_reply(text: str, *args: Any, **kwargs: Any) -> str:
+    def sanitize_generated_reply(text: str, *args: Any, **kwargs: Any) -> str:  # type: ignore[misc]
         return str(text or "").strip()
 
 try:
     from front.discord.reply.reply_core_sending import run_semantic_send_gate
 except ImportError:
-    async def run_semantic_send_gate(
+    async def run_semantic_send_gate(  # type: ignore[misc]
         *,
         path: str,
         reply: str,

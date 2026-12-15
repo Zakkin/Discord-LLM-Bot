@@ -21,82 +21,27 @@ from harness.agent.memory_manager.logic import get_relevant_memories, get_user_h
 from ollama_bot.common.ollama_helpers import extract_first_user_facing_reply, looks_like_abnormal_assistant_reply, looks_like_parrot_reply, sanitize_generated_reply, truncate_text
 from ollama_bot.ollama_chat_.ollama_chat_helpers import _get_channel_kind
 from front.hutaba.monitor.img2chan_context import _get_img2chan_helper, cfg, cfg_bool, cfg_float, cfg_int, log
-from front.hutaba.utils import _IMG_THREAD_URL_PATTERN, normalize_img_thread_url
+from front.hutaba.utils import (
+    _IMG_THREAD_URL_PATTERN,
+    _normalize_img_post_no,
+    normalize_img_thread_url,
+)
 from lib.config_utils import cfg_persona_namespace as _cfg_persona_namespace
 from lib.text_utils import compact_exception_message as _compact_exception_message
-
-try:
-    from front.hutaba.client.img2chan import _normalize_img_post_no  # type: ignore[attr-defined]
-except Exception:
-    def _normalize_img_post_no(value: object) -> str:
-        text = str(value or "").strip()
-        if not text:
-            return ""
-        match = re.search(r"No\.(\d+)", text, flags=re.IGNORECASE)
-        if match:
-            return match.group(1)
-        match = re.search(r"(?<!\d)(\d{6,})(?!\d)", text)
-        return match.group(1) if match else ""
-
-try:
-    from harness.agent.prompt_parser.prompt_manager.budget import sanitize_memory_candidates
-except Exception:
-    def sanitize_memory_candidates(memory_lines: list[str], last_assistant_text: str = "") -> list[str]:
-        return [str(line).strip() for line in memory_lines if str(line).strip()]
-
-try:
-    from harness.agent.prompt_parser.parser.validation import (
-        find_persona_tone_loss,
-        persona_tone_reason_message,
-    )
-except ImportError:
-    # harness 側の実装が無い環境でも単体動作するフォールバック（口調検査は無効化）
-    def find_persona_tone_loss(
-        body: str,
-        *,
-        first_person: str = "",
-        exempt_max_chars: int = 20,
-        markers: Iterable[str] | None = None,
-    ) -> str | None:
-        return None
-
-    def persona_tone_reason_message(code: str | None) -> str:
-        return str(code or "")
+from front.hutaba.monitor.img2chan_posting_parts.deps import (
+    SlangEntry,
+    filter_query_terms_by_slang,
+    find_persona_tone_loss,
+    format_slang_guidance_for_prompt,
+    lookup_slang_in_text,
+    persona_tone_reason_message,
+    sanitize_memory_candidates,
+)
 
 try:
     from harness.agent.tool_registry.web_research.helpers import extract_named_term_candidates
 except Exception:
     extract_named_term_candidates = None  # type: ignore[assignment]
-
-try:
-    from harness.agent.memory_manager.logic import (
-        SlangEntry,
-        filter_query_terms_by_slang,
-        format_slang_guidance_for_prompt,
-        lookup_slang_in_text,
-    )
-except (ImportError, AttributeError):
-    # 他モジュール未完了時・単体テスト用のセーフフォールバック
-    _LOCAL_PREFIX_SLANG = {"すみフラ", "うろフラ", "フラ"}
-    SlangEntry = dict[str, Any]  # type: ignore[misc,assignment]
-
-    def lookup_slang_in_text(text: str) -> list[dict[str, Any]]:  # type: ignore[misc]
-        matched = []
-        for term in _LOCAL_PREFIX_SLANG:
-            if term in text:
-                matched.append({
-                    "term": term,
-                    "meaning": "質問・相談の前置き略語",
-                    "guidance": "キャラクター名や作品名ではなく、質問・相談の前置き略語です。",
-                    "strip_from_query": True,
-                })
-        return matched
-
-    def filter_query_terms_by_slang(terms: list[str]) -> list[str]:
-        return [t for t in terms if t.strip() not in _LOCAL_PREFIX_SLANG and not any(p in t for p in ("すみフラ", "うろフラ"))]
-
-    def format_slang_guidance_for_prompt(entries: list[dict[str, Any]]) -> list[str]:  # type: ignore[misc]
-        return [f"- 『{e['term']}』: {e.get('guidance', e.get('meaning', ''))}" for e in entries if 'term' in e]
 
 try:
     from harness.agent.hooks import POST_PRE_SEND, HookContext, run_hooks
@@ -228,6 +173,11 @@ from front.hutaba.monitor.img2chan_posting_parts.context_mixin import _Img2chanC
 from front.hutaba.monitor.img2chan_posting_parts.execution_mixin import _Img2chanExecutionMixin
 from front.hutaba.monitor.img2chan_posting_parts.policy_mixin import _Img2chanPolicyMixin
 from front.hutaba.monitor.img2chan_posting_parts.patrol_mixin import _Img2chanPatrolMixin
+from front.hutaba.monitor.img2chan_posting_parts.quote_mode import (
+    collect_valid_spontaneous_quote_posts,
+    decide_hutaba_spontaneous_quotes,
+    resolve_hutaba_quote_mode,
+)
 from front.hutaba.monitor.img2chan_posting_parts.text_guards import (
     ParrotReason,
     _CHIMERA_GENERIC_TERMS,
@@ -1150,6 +1100,8 @@ class _Img2chanPostingMixin(
                     quote_reply_numbers = []
                 else:
                     # target_reply が None の自発書き込み時のみ、孤立防止の被返信バリデーションを実施
+                    raw_quote_posts = list(quote_post_numbers)
+                    raw_quote_replies = list(quote_reply_numbers)
                     helper = _get_img2chan_helper()
                     counter_fn = getattr(helper, "calculate_img_thread_reply_counts", None)
                     raw_counts = counter_fn(thread) if callable(counter_fn) else {}
@@ -1163,70 +1115,36 @@ class _Img2chanPostingMixin(
                             int(reply_counts.get(f"No.{norm}", 0) or 0),
                         )
 
-                    valid_quote_posts: list[str] = []
                     find_quoted_fn = getattr(helper, "find_img_thread_quoted_posts", None)
                     find_post_fn = getattr(helper, "_find_img_thread_post", None)
+                    valid_quote_posts = collect_valid_spontaneous_quote_posts(
+                        thread=thread,
+                        quote_post_numbers=quote_post_numbers,
+                        quote_reply_numbers=quote_reply_numbers,
+                        get_reply_count=_get_reply_count,
+                        find_post_fn=find_post_fn,
+                        find_quoted_fn=find_quoted_fn,
+                    )
 
-                    for p in quote_post_numbers:
-                        p_norm = _normalize_img_post_no(p)
-                        target_p = p_norm or str(p).strip()
-                        if _get_reply_count(p) > 0:
-                            if target_p and target_p not in valid_quote_posts:
-                                valid_quote_posts.append(target_p)
-                        else:
-                            # 親レスの探索
-                            target_post = find_post_fn(thread, post_no=p_norm) if callable(find_post_fn) else None
-                            if target_post and callable(find_quoted_fn):
-                                quoted_parents = list(find_quoted_fn(thread, target_post, max_targets=1) or [])
-                                if quoted_parents:
-                                    parent_no = _normalize_img_post_no(quoted_parents[0].get("post_no"))
-                                    if parent_no and _get_reply_count(parent_no) > 0:
-                                        log.info("[hutaba] 未返信レス %s を親レス %s （被返信あり）に補正", p, parent_no)
-                                        if parent_no not in valid_quote_posts:
-                                            valid_quote_posts.append(parent_no)
-
-                    for r in quote_reply_numbers:
-                        target_post = find_post_fn(thread, reply_no=r) if callable(find_post_fn) else None
-                        r_p_no = _normalize_img_post_no(target_post.get("post_no")) if target_post else ""
-                        if _get_reply_count(str(r)) > 0 or (r_p_no and _get_reply_count(r_p_no) > 0):
-                            target_val = r_p_no or str(r)
-                            if target_val and target_val not in valid_quote_posts:
-                                valid_quote_posts.append(target_val)
-                        else:
-                            if target_post and callable(find_quoted_fn):
-                                quoted_parents = list(find_quoted_fn(thread, target_post, max_targets=1) or [])
-                                if quoted_parents:
-                                    parent_no = _normalize_img_post_no(quoted_parents[0].get("post_no"))
-                                    if parent_no and _get_reply_count(parent_no) > 0:
-                                        log.info("[hutaba] 未返信レス >>%d を親レス %s （被返信あり）に補正", r, parent_no)
-                                        if parent_no not in valid_quote_posts:
-                                            valid_quote_posts.append(parent_no)
-
-                    replies_list = list(thread.get("replies") or [])
-                    total_replies = int(thread.get("total_reply_count") or len(replies_list))
-                    is_active_thread = total_replies >= 10 or len(replies_list) >= 10
-
-                    # 進行中スレッド（10レス以上）では孤立レスや空配列であっても絶対に剥奪しない
-                    if is_active_thread and not valid_quote_posts:
-                        best_hot_no = ""
-                        best_cnt = 0
-                        for cand in reversed(replies_list):
-                            c_no = _normalize_img_post_no(cand.get("post_no"))
-                            cnt = _get_reply_count(c_no)
-                            if cnt > best_cnt:
-                                best_cnt = cnt
-                                best_hot_no = c_no
-                        if best_hot_no:
-                            log.info("[hutaba] 孤立レス/空配列を検知。最多被返信レス %s (返信:%d件) へ強制合流", best_hot_no, best_cnt)
-                            valid_quote_posts = [best_hot_no]
-
-                    # 確定
-                    if valid_quote_posts:
-                        quote_post_numbers = [valid_quote_posts[0]]
-                        quote_reply_numbers = []
-                    else:
-                        quote_post_numbers = []
-                        quote_reply_numbers = []
+                    resolved_quotes, quote_reason, quote_tail_gap = decide_hutaba_spontaneous_quotes(
+                        thread=thread,
+                        comment=cleaned_comment,
+                        raw_quote_posts=raw_quote_posts,
+                        raw_quote_replies=raw_quote_replies,
+                        valid_quote_posts=valid_quote_posts,
+                        get_reply_count=_get_reply_count,
+                        find_post_fn=find_post_fn,
+                    )
+                    log.info(
+                        "[hutaba] [QUOTE_MODE] mode=%s quoted=%s reason=%s gap=%s url=%s",
+                        resolve_hutaba_quote_mode(),
+                        bool(resolved_quotes),
+                        quote_reason,
+                        quote_tail_gap,
+                        url,
+                    )
+                    quote_post_numbers = resolved_quotes
+                    quote_reply_numbers = []
 
                 effective_target_reply = target_reply or self._resolve_img2chan_quoted_target_reply(
                     thread,

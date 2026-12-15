@@ -32,11 +32,12 @@ from front.hutaba.monitor.img2chan_posting_parts.text_guards import (
     ParrotReason,
     _HUTABA_META_COMMENTARY_RE,
     _HUTABA_META_SEARCH_REPORT_RE,
-    _SELF_PROJECTION_SYMPATHY_RE,
     _SOLUTION_HINT_MARKER_RE,
+    _has_hutaba_meta_alienation,
     _is_hutaba_thread_expiring_soon,
     _is_img2chan_request_thread,
     _is_img2chan_stream_or_live_thread,
+    _matches_self_projection_sympathy,
     _normalize_for_sibling_plagiarism_check,
     _parse_hutaba_post_no_int,
     _sanitize_hutaba_reply_text,
@@ -433,6 +434,7 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
             "- 周囲のレス（他人のツッコミや判定結果）を『〇〇ってツッコミが来てますけど』のように他人の発言としてメタ実況・報告することは厳禁です。スレッドの空気として内在化し、自分自身のスタンスで語ってください。",
             "- 周囲のレスの単語を適当に繋ぎ合わせたキメラ疑問文（『〜なんですかね？』）は禁止です。相談にはズバッと結論ファーストでアドバイスしてください。",
             "- 【既出ツッコミ・回答の言い換えパクり・キメラ合体厳禁】すでに他のとしあきが書いているツッコミや回答（例: 『もう2割くらい下がってる』『がっつり下がって欲しいが無理だろな』等）を語尾だけ変えて繰り返したり、複数の他人のレスを繋ぎ合わせて自分の発言にすることは【絶対厳禁】です。他人が既に言った内容は避け、まだ出ていない別の視点・理由・リアクションを1つだけ自分の言葉で書いてください。ただし、スレの定着用語（例: クリーンインストール）をそのままの形で使うことは禁止ではない。禁止なのは、他人のツッコミの内容・結論・数字を語尾だけ変えて繰り返すことと、複数のツッコミを繋ぎ合わせることである。",
+            "- 【メタ疎外感逃避・主語取り違えの禁止】『置いてけぼりになっちゃいます』『自分だけ置いていかれる』『話についていけない』等の疎外感アピールや、他人の状況・疎外感を自分の被害に取り違えた文を付け足すことは厳禁です。対象レスの内容に対して等身大に短く反応してください。",
         ]
         if excerpt:
             lines.append(f"- 対象レスの本文をそのまま写したら失敗です。対象レス: {excerpt}")
@@ -488,7 +490,7 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
                 return "quoted_own_post"
 
         body = comment_text
-        if _SELF_PROJECTION_SYMPATHY_RE.search(body):
+        if _matches_self_projection_sympathy(body):
             # 対象レスまたは引用元が相談・困りごとであり、かつ具体的な解決ヒント語が含まれていない場合
             ref_texts: list[str] = []
             if isinstance(target_reply, dict):
@@ -500,7 +502,7 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
             if any(_HUTABA_CONSULTATION_RE.search(t) for t in ref_texts):
                 # 1文目（共感）を除いた後半に解決策の提案がない場合は自己投影ミラーリングと判定
                 lines_no_quote = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith((">", "＞"))]
-                non_sympathy_text = " ".join(ln for ln in lines_no_quote if not _SELF_PROJECTION_SYMPATHY_RE.search(ln))
+                non_sympathy_text = " ".join(ln for ln in lines_no_quote if not _matches_self_projection_sympathy(ln))
                 if not _SOLUTION_HINT_MARKER_RE.search(non_sympathy_text):
                     return "self_projection_sympathy_mirror"
 
@@ -509,6 +511,23 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
 
         if _HUTABA_META_COMMENTARY_RE.search(body):
             return "meta_commentary_report"
+
+        target_txt_for_alienation = (
+            str(target_reply.get("text") or target_reply.get("body") or "")
+            if isinstance(target_reply, dict)
+            else ""
+        )
+        op_txt_for_alienation = (
+            f"{thread.get('title') or ''}\n{thread.get('op_text') or ''}"
+            if isinstance(thread, dict)
+            else ""
+        )
+        if _has_hutaba_meta_alienation(
+            body,
+            target_text=target_txt_for_alienation,
+            op_text=op_txt_for_alienation,
+        ):
+            return "meta_alienation_escape"
 
         # 7. スレッド内の他人の既存レス（子レス・周辺レス）の語尾変えパクり・キメラ合体検知
         if isinstance(thread, dict):
@@ -624,9 +643,10 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
                     )
 
                 # 8. 固有語の出所によるキメラ検出（語を置換した言い換えは文字列一致では捕捉できない）
+                has_target_reply = isinstance(target_reply, dict)
                 target_text_for_chimera = (
                     str((target_reply or {}).get("body") or (target_reply or {}).get("text") or "")
-                    if isinstance(target_reply, dict)
+                    if has_target_reply
                     else ""
                 )
                 chimera_hits = find_chimera_sentences(
@@ -638,11 +658,17 @@ class _Img2chanPolicyMixin(_Img2chanPostingBase):
                         for rep in dedup_pool
                         if not (target_post_no and _parse_hutaba_post_no_int(rep) == target_post_no)
                     ],
+                    plain_post=not has_target_reply,
                 )
                 if chimera_hits:
+                    matched_chimera_nos: list[int] = []
+                    for hit in chimera_hits:
+                        pno = int(hit.get("matched_post_no") or 0)
+                        if pno not in matched_chimera_nos:
+                            matched_chimera_nos.append(pno)
                     return ParrotReason(
                         "sibling_entity_chimera",
-                        matched_sibling_post_nos=[chimera_hits[0]["matched_post_no"]],
+                        matched_sibling_post_nos=matched_chimera_nos or [chimera_hits[0]["matched_post_no"]],
                         longest_common_subsequence_len=0,
                     )
 

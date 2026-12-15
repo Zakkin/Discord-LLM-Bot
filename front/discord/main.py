@@ -26,12 +26,6 @@ from discord.ext import commands
 from ollama_bot.config_loader import config
 from ollama_bot.common.config_helpers import cfg_managed_channel_ids, cfg_primary_channel_id
 from lib.config_utils import cfg_command_ignored_user_ids, cfg_int_set, is_user_command_blocked, resolve_bot_token
-
-
-def _command_sync_scope() -> str:
-    return str(getattr(config, "APP_COMMAND_SYNC_SCOPE", "guild") or "guild").strip().lower()
-
-
 from front.discord.cog import setup_ollama_chat
 from ollama_bot.common.ollama_helpers import close_ollama_session
 

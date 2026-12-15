@@ -51,41 +51,6 @@ def collect_self_names() -> tuple[str, ...]:
     return _normalize_self_names(raw_values)
 
 
-def find_self_name_vocative(
-    text: str,
-    names: Sequence[str] | Iterable[str],
-) -> str | None:
-    """本文中の「自分への呼びかけ」に一致した名前を返す。無ければ None。
-
-    対象パターンは次の2種のみ:
-    (a) 行頭（引用行 `>` / `＞` で始まる行は除く）の `{name}` の直後に `、` `，` `！` `!` のいずれか
-    (b) 文末記号（`。` `！` `？`）の直後の `{name}` の直後に `、` `，`
-    `{name}は` `{name}の` `{name}が` 等の通常の言及は対象外とする。
-    names は長い順に試す（部分一致で短い名前が先に当たるのを防ぐ）。
-    """
-    raw = str(text or "")
-    if not raw:
-        return None
-    ordered_names = _normalize_self_names(names)
-    if not ordered_names:
-        return None
-
-    names_alt = "|".join(re.escape(n) for n in ordered_names)
-    head_re = re.compile(rf"^[ \t]*({names_alt})[、，！!]")
-    mid_re = re.compile(rf"[。！？][ \t]*({names_alt})[、，]")
-
-    for line in raw.splitlines():
-        if line.lstrip().startswith(_QUOTE_PREFIXES):
-            continue
-        m_head = head_re.match(line)
-        if m_head:
-            return m_head.group(1)
-        m_mid = mid_re.search(line)
-        if m_mid:
-            return m_mid.group(1)
-    return None
-
-
 def strip_self_name_vocative(
     text: str,
     names: Sequence[str] | Iterable[str],

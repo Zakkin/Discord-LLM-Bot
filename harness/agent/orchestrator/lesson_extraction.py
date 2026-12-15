@@ -22,6 +22,11 @@ from lib.config_utils import (
     cfg_int,
     cfg_persona_namespace,
 )
+from lib.date_utils import parse_iso_timestamp as _parse_created_at
+from harness.agent.orchestrator._activity_helpers import (
+    resolve_middle_model,
+    search_bot_activities_safe as _search,
+)
 from ollama_bot.common.ollama_helpers import call_ollama_json
 
 log = logging.getLogger("harness.agent.orchestrator.lesson_extraction")
@@ -134,10 +139,7 @@ def lesson_extract_interval_sec() -> int:
 
 def resolve_lesson_model() -> str:
     """抽出モデル（middle 系）を config の OLLAMA_MIDDLE_MODEL 経由で解決する（§140 準拠）。"""
-    try:
-        return str(cfg("OLLAMA_MIDDLE_MODEL", "") or "").strip()
-    except Exception:
-        return ""
+    return resolve_middle_model(cfg)
 
 
 def _is_conversation_active() -> bool:
@@ -152,20 +154,6 @@ def _is_conversation_active() -> bool:
     except Exception as e:
         log.warning("[LESSON] conversation registry unavailable; continuing (fail-open): %r", e)
         return False
-
-def _parse_created_at(value: Any) -> float:
-    raw = str(value or "").strip()
-    if not raw:
-        return 0.0
-    if raw.endswith(("Z", "z")):
-        raw = f"{raw[:-1]}+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
-        return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
 
 
 def _parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -199,18 +187,6 @@ def _parse_nonneg_int(raw: Any) -> int | None:
     if isinstance(raw, str) and raw.strip().isdigit():
         return int(raw.strip())
     return None
-
-
-async def _search(memory_store: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    search_fn = getattr(memory_store, "search_bot_activities", None)
-    if not callable(search_fn):
-        return []
-    rows = search_fn(**kwargs)
-    if inspect.isawaitable(rows):
-        rows = await rows
-    if not isinstance(rows, (list, tuple)):
-        return []
-    return [dict(r) for r in rows if isinstance(r, dict)]
 
 
 def _normalize_lesson_text(text: str) -> str:

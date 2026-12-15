@@ -33,22 +33,13 @@ from front.hutaba.monitor.img2chan_context import (
     cfg_int,
     log,
 )
-from front.hutaba.utils import _IMG_THREAD_URL_PATTERN, normalize_img_thread_url
+from front.hutaba.utils import (
+    _IMG_THREAD_URL_PATTERN,
+    _normalize_img_post_no,
+    normalize_img_thread_url,
+)
 from lib.config_utils import cfg_persona_namespace as _cfg_persona_namespace
 from lib.text_utils import compact_exception_message as _compact_exception_message
-
-try:
-    from front.hutaba.client.img2chan import _normalize_img_post_no  # type: ignore[attr-defined]
-except Exception:
-    def _normalize_img_post_no(value: object) -> str:
-        text = str(value or "").strip()
-        if not text:
-            return ""
-        match = re.search(r"No\.(\d+)", text, flags=re.IGNORECASE)
-        if match:
-            return match.group(1)
-        match = re.search(r"(?<!\d)(\d{6,})(?!\d)", text)
-        return match.group(1) if match else ""
 
 try:
     from harness.agent.prompt_parser.prompt_manager.budget import sanitize_memory_candidates

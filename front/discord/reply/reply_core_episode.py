@@ -13,6 +13,11 @@ from typing import Any, Sequence, TYPE_CHECKING
 import discord
 
 from lib.config_utils import cfg_persona_namespace
+from harness.agent.memory_manager.post_reply_handler import (
+    episode_importance_score as _post_reply_episode_importance_score,
+    episode_source_label as _post_reply_episode_source_label,
+    summarize_bot_action_for_episode as _post_reply_summarize_bot_action_for_episode,
+)
 from front.discord.common.discord_helpers import format_message_reactions
 from ollama_bot.common.emotion_helpers import (
     build_memory_emotion_tags,
@@ -286,48 +291,17 @@ class ReplyEpisodeMixin(_OllamaChatReplyCoreBase):
         assistant_text: str,
         incoming_emotion_scores: dict[str, float] | None,
     ) -> float:
-        peak = max((float(v or 0.0) for v in (incoming_emotion_scores or {}).values()), default=0.0)
-        text = str(user_text or "").strip()
-        reply = str(assistant_text or "").strip()
-        importance = peak * 0.7
-        if len(text) >= 30:
-            importance += 0.08
-        if any(marker in text for marker in ("助けて", "つらい", "しんどい", "怖い", "やばい", "ごめん", "ありがとう", "嬉しい", "かなしい", "悲しい")):
-            importance += 0.12
-        if any(marker in reply for marker in ("大丈夫", "落ち着", "まず", "なら", "してみ", "確認")):
-            importance += 0.08
-        return max(0.0, min(1.0, importance))
+        return _post_reply_episode_importance_score(
+            user_text=user_text,
+            assistant_text=assistant_text,
+            incoming_emotion_scores=incoming_emotion_scores,
+        )
 
     def _episode_source_label(self, source: str, research_result: dict[str, Any] | None = None) -> str:
-        mode = str((research_result or {}).get("mode") or source or "").strip().lower()
-        if mode == "x_timeline":
-            return "Xタイムライン"
-        if mode == "img_top5":
-            return "IMG勢い上位"
-        if mode == "img_thread":
-            return "IMGスレッド"
-        if mode in {"browser_read_url", "browser_search", "simple_search"}:
-            return "Web調査"
-        if mode == "x":
-            return "Xタイムライン"
-        if mode == "img":
-            return "IMG勢い上位"
-        return "Discord"
+        return _post_reply_episode_source_label(source, research_result)
 
     def _summarize_bot_action_for_episode(self, runtime: MessageRuntime, assistant_text: str) -> str:
-        action_style = str(getattr(runtime, "selected_action_style", "") or "").strip()
-        style_map = {
-            "tease_then_answer": "軽くツッコミを入れてから答えた",
-            "give_steps_first": "結論や手順を先に示した",
-            "short_reaction": "短く反応した",
-            "direct_reply": "率直に答えた",
-            "validate_first": "まず受け止めてから答えた",
-            "clarify_gently": "やわらかく確認しながら返した",
-        }
-        if action_style in style_map:
-            return style_map[action_style]
-        cleaned = truncate_text(str(assistant_text or "").strip(), 80)
-        return cleaned or "返答した"
+        return _post_reply_summarize_bot_action_for_episode(runtime, assistant_text)
 
     def _build_episode_what_text(
         self,

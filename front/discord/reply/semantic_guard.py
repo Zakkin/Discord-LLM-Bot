@@ -164,6 +164,48 @@ _NAME_PREFIX_ACTOR_RE = re.compile(
     r"([ぁ-んァ-ヶー\u4e00-\u9fa5a-zA-Z0-9_]{2,})(?:に(?:奪わ|取ら|言わ|教え|もら|され)|が(?:持って|言っ|やっ|奪っ)た)"
 )
 _SELF_PROJECTION_RISK_RE = re.compile(r"(?:ワイ|私|僕|俺|自分|あたし|わたし|うち)も")
+_ALIENATION_SELF_PROJECTION_RE = re.compile(
+    r"(?:置いていかれ|置いて行かれ|おいていかれ|置いてけぼり|おいてけぼり|蚊帳の外|仲間外れ|仲間はずれ|ハブられ|はぶられ)"
+)
+_SELF_ISOLATION_TAIL_PATTERN = (
+    r"(?:だけ|ばかり|ばっかり)(?:が|は|を|に)?"
+    r"(?:置いて|おいて|残さ|のこさ|忘れ|わすれ|除外|仲間|知ら|分から|わから|ついていけ)"
+)
+_GENERIC_FIRST_PERSONS: tuple[str, ...] = ("ワイ", "私", "僕", "俺", "自分", "あたし", "わたし", "うち")
+
+
+def _resolve_self_projection_subjects(bot_name: str | None = None) -> tuple[str, ...]:
+    """汎用一人称に加え、設定の BOT_FIRST_PERSON および bot_name を重複なく返す。"""
+    subjects: list[str] = list(_GENERIC_FIRST_PERSONS)
+    candidates = [
+        str(cfg("BOT_FIRST_PERSON", "") or "").strip(),
+        str(bot_name or "").strip(),
+    ]
+    for cand in candidates:
+        if cand and len(cand) <= 16 and cand not in subjects:
+            subjects.append(cand)
+    return tuple(subjects)
+
+
+def _has_self_projection_risk(
+    reply_text: str,
+    *,
+    bot_name: str | None = None,
+) -> bool:
+    """自己投影ミラーリング・疎外感の主語取り違えリスク（疑い立て専用）を判定する。"""
+    if not reply_text:
+        return False
+    if _SELF_PROJECTION_RISK_RE.search(reply_text):
+        return True
+    if _ALIENATION_SELF_PROJECTION_RE.search(reply_text):
+        return True
+    subjects = _resolve_self_projection_subjects(bot_name=bot_name)
+    subj_alt = "|".join(re.escape(s) for s in subjects)
+    if re.search(rf"(?:{subj_alt})も", reply_text):
+        return True
+    if re.search(rf"(?:{subj_alt}){_SELF_ISOLATION_TAIL_PATTERN}", reply_text):
+        return True
+    return False
 _QUESTION_ENDINGS: tuple[str, ...] = ("のか", "の？", "ですか", "ますか", "かな")
 _QUESTION_INVERTED_RE = re.compile(
     r"(?<![こそあど])のか[\s　]*(?!(?:分か|わか|知|しら|しっ|気にな|きにな|忘れ|わすれ|覚え|おぼえ|教え|おしえ|思|おも|聞|言|書|読))[^\s。！？!?\n]{1,5}$"
@@ -503,8 +545,8 @@ def assess_reply_risk(
         else _extract_latest_speaker_text(context_lines, current_speaker)
     )
 
-    # 5. 自己投影ミラーリングリスク検査
-    if reply_text and _SELF_PROJECTION_RISK_RE.search(reply_text):
+    # 5. 自己投影ミラーリング・疎外感の主語取り違えリスク検査
+    if reply_text and _has_self_projection_risk(reply_text, bot_name=bot_name):
         needs_check = True
         reasons.append("self_projection_risk")
 
@@ -652,7 +694,7 @@ async def inspect_reply_semantics(
     prompt_parts.append(
         "以下の12項目について検査しJSONで答えなさい:\n"
         "1. reasserts_denied: 否定済みリストの内容を言い換え含めて再主張しているか\n"
-        "2. subject_swap: 誰が何をしたか主語や立場を取り違えているか\n"
+        "2. subject_swap: 誰が何をしたか・誰の状況かを主語や立場を取り違えているか（例: 会話内の他者が感じている疎外感や不満・行動を、Bot 自身の被害や『自分だけ置いていかれる』等の立場にすり替えている場合も true）\n"
         "3. contradicts_latest_user: 直近ユーザー発言と矛盾する前提か\n"
         "4. actor_mismatch: 返信が言及した行為者（誰がやったか）が、会話履歴や出来事メモの記録と食い違っているか\n"
         "5. self_contradiction: 生成された返信が、Bot自身の直前発言の主張と矛盾している場合に true（例: 直前に「できる」と言ったことを、理由なく「できない」と覆す）。相手発言との矛盾は contradicts_latest_user の担当であり、ここでは扱わない\n"

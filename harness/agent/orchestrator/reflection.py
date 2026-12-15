@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import datetime, timedelta, timezone
-import inspect
 import logging
 import re
 import time
@@ -40,6 +39,7 @@ from harness.agent.memory_manager.reflection import (
     resolve_speaker_for_belief,
 )
 from harness.agent.observation.reflection_evaluator import ReflectionEvaluator
+from harness.agent.orchestrator.proactive_parts.helpers import _safe_await
 
 _ReflectionFailureTracker: Any
 _apply_json_only_suffix: Any
@@ -80,13 +80,6 @@ def safe_close_coroutine(coro: Any) -> None:
             coro.close()
         except Exception as e:
             log.warning("failed to close coroutine: %s", e)
-
-
-async def _safe_await(val: Any) -> Any:
-    """非同期／同期戻り値を安全に待機するヘルパー。"""
-    if inspect.isawaitable(val):
-        return await val
-    return val
 
 
 def get_reflection_schema(max_beliefs: int = 5) -> dict[str, Any]:

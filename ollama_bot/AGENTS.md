@@ -29,6 +29,7 @@
    - 行動ログ（bot_activities: 自分の体験の台帳）環境設定（`ACTIVITY_LOG_ENABLED`, `ACTIVITY_LOG_RETENTION_DAYS`, `ACTIVITY_RECALL_MAX_ITEMS`, `ACTIVITY_SUMMARY_MAX_CHARS`, `ACTIVITY_TARGET_TEXT_MAX_CHARS` による全フロント共通行動ログの有効化・保持日数・想起件数・要約最大文字数・対象テキスト最大文字数管理）。
    - 記憶の出所（provenance）環境設定（`MEMORY_PROVENANCE_ENABLED`, `MEMORY_PROVENANCE_QUOTE_MAX_CHARS` による記憶の出所記録・注入・Bot単独事実昇格防止および引用抜粋長管理、既定 True / 120文字）。
    - Harness² 自己改善環境設定（`HARNESS_OVERLAY_*`, `HARNESS_REPLAY_*`, `HARNESS_EVOLUTION_*`, `HARNESS_IMPROVER_MODEL`, `HARNESS_CANARY_*` による宣言的オーバーレイ・リプレイ収集・オフライン検証・カナリア評価およびコーチ役モデル独立指定の管理、適用モード既定 `"proposal"`）。
+   - Discord／ふたば返信・引用使い分け環境設定（`REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD`（既定 `300.0` 秒）、`DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED`（既定 `True`）、`DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS`（既定 `120` 文字）、`HUTABA_QUOTE_MODE`（既定 `"adaptive"` / `"always_quote"`）、`HUTABA_QUOTE_MIN_GAP`（既定 `2` 件）による直下通常レス・リプライ継続短文判定・ふたば適応的引用モードの制御）。
 2. **Ollama クライアント＆排他制御（`common/ollama/`）**:
    - `call_ollama_chat`, `call_ollama_json`, `call_ollama_caption`, `call_ollama_embeddings` の通信基盤。
    - `call_ollama_json` における切断サルベージ引数 `salvage_comment_on_truncation` の透過的中継と過渡状態フォールバック（下流未対応時の `TypeError` 吸収・再呼び出し）。
@@ -55,6 +56,7 @@
 4. **後方互換シム層の保守（`ollama_chat_/` 配下）**:
    - `front/discord/` への移管に伴い設置された薄い互換シム（委譲モジュール）の整合性維持。
    - 外部・既存テストからの参照互換性の保証。
+   - 分類器互換シム（`ollama_chat_/reply_classifier.py` → `front.discord.reply.classifier`）および回帰テスト（`tests/test_reply_classifier.py`）において、`REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD` / `DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED` / `DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS` 等の返信使い分け契約と整合させること。
 
 ---
 
@@ -98,4 +100,11 @@ PYTHONPATH=mock_libs:. mypy --config-file mypy.ini ollama_bot
 - 新規コードは、同ディレクトリの兄弟モジュール（新規ファイル）、または既存の分割パッケージ（例: front/hutaba/client/img2channet_parts/）へ新設し、巨大ファイル側の変更は import と呼び出し箇所の最小限に留めること。
 - 既存コードの小規模な修正（バグ修正・文言やパラメータの変更など）はこの限りではない。
 - ファイルを新規作成した場合は、customize_for_github.py による公開エクスポートの対象に含まれているかを必ず確認すること（対象外だと公開側から静かに消える）。
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、Ollama / OpenAI 互換クライアント（`common/ollama/`）、Structured Outputs（`call_ollama_json`）、Vision キャプション（`vision_caption.py`）、感情スコアリング（`emotion/`）等 LLM 通信・応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_VISION_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイントのみとし、**Discord・ふたば・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）・本番感情JSON の書き換えは絶対に行わないこと**。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。
 

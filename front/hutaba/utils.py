@@ -3,6 +3,7 @@ img.2chan.net (ふたば☆ちゃんねる) 関連の共通ユーティリティ
 """
 from __future__ import annotations
 
+import contextlib
 import re
 from typing import Any
 
@@ -75,6 +76,75 @@ def _normalize_img_post_no(value: object) -> str:
         return match.group(1)
     match = re.search(r"(?<!\d)(\d{6,})(?!\d)", text)
     return match.group(1) if match else ""
+
+
+def _normalize_img_reply_no(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    match = re.search(r">>\s*(\d+)", text)
+    if not match:
+        match = re.search(r"(?<!\d)(\d{1,4})(?!\d)", text)
+    if not match:
+        return 0
+    with contextlib.suppress(Exception):
+        reply_no = int(match.group(1))
+        if reply_no > 0:
+            return reply_no
+    return 0
+
+
+def _find_img_thread_post(
+    thread: dict[str, Any],
+    *,
+    post_no: str = "",
+    reply_no: int = 0,
+) -> dict[str, Any] | None:
+    normalized_post_no = _normalize_img_post_no(post_no)
+    op_post_no = _normalize_img_post_no(thread.get("op_post_no"))
+    if normalized_post_no and op_post_no and normalized_post_no == op_post_no:
+        return {
+            "post_no": op_post_no,
+            "number": 0,
+            "text": str(thread.get("op_text") or "").strip(),
+            "is_op": True,
+        }
+
+    for reply in list(thread.get("replies") or []):
+        if normalized_post_no and _normalize_img_post_no(reply.get("post_no")) == normalized_post_no:
+            return {
+                "post_no": normalized_post_no,
+                "number": int(reply.get("number") or 0),
+                "text": str(reply.get("text") or "").strip(),
+                "is_op": False,
+            }
+        if reply_no and int(reply.get("number") or 0) == reply_no:
+            return {
+                "post_no": _normalize_img_post_no(reply.get("post_no")),
+                "number": reply_no,
+                "text": str(reply.get("text") or "").strip(),
+                "is_op": False,
+            }
+    return None
+
+
+def _extract_img_quote_lines(text: object) -> list[str]:
+    return [item[1] for item in _extract_img_quote_line_items(text)]
+
+
+def _format_img_thread_post_header(post: dict[str, Any]) -> str:
+    header = "OP" if bool(post.get("is_op")) else "(番号不明)"
+    number = int(post.get("number") or 0)
+    if number > 0:
+        header = f">>{number}"
+    post_no = _normalize_img_post_no(post.get("post_no"))
+    if post_no:
+        header += f" No.{post_no}"
+    return header
 
 
 def _iter_img_thread_posts(thread: dict[str, Any]) -> list[dict[str, Any]]:

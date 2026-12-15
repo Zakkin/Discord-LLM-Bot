@@ -68,7 +68,18 @@ harness/agent/tool_registry/
 │   ├── weather.py             # 天気予報ツール
 │   └── mcp.py                 # MCP (Model Context Protocol) 連携アダプター
 ├── web_research/              # Web調査・検索基盤パッケージ
-│   ├── dispatch.py            # リサーチディスパッチ
+│   ├── dispatch.py            # リサーチディスパッチ本体（dispatch_parts を再エクスポート）
+│   ├── dispatch_parts/        # dispatch.py から分割した純粋補助モジュール群（§203）
+│   │   ├── __init__.py
+│   │   ├── http_parsers.py    # DDG Lite / チャレンジ判定 / Bing HTML パーサ群
+│   │   ├── source_ranking.py  # PDF判定 / 品質評価 / コンテンツ有無フィルタ / RRFランキング
+│   │   └── query_planning.py  # 現在日時 / 話者名サニタイザ / 観察プロンプト / 既知語記録
+│   ├── helpers.py             # リサーチ要否判定・用語抽出本体（helpers_parts を再エクスポート）
+│   ├── helpers_parts/         # helpers.py から分割した純粋補助モジュール群（§201）
+│   │   ├── __init__.py
+│   │   ├── url_and_domain.py  # 日時・URL/IP安全性・ドメイン信頼度・HTMLクリーンアップ・ログイン壁判定
+│   │   ├── excerpt.py         # 用語正規化・クエリ語分割・文分割・簡易IDF・関連パッセージ抜粋抽出
+│   │   └── query_and_terms.py # 真偽/画像/数式/パズル/日常独白/教示判定・既知語キャッシュ・深掘り判定・話者除去・クエリ構築
 │   ├── page_registry.py       # web_run用ページ保持レジストリ（メモリ内FIFO・TTL）
 │   └── ...
 └── mcp/                       # MCP クライアント・具象プロトコル連携
@@ -235,7 +246,7 @@ builder_prompt = (
 
 ### 6. リサーチディスパッチ対応モード一覧 (`web_research/dispatch.py`)
 
-`research_dispatch` は、ユーザー発話やコンテキストから最適なリサーチ手段を自動解決（`mode="auto"`）または明示指定（`mode` 引数）によってディスパッチします。
+`research_dispatch` は、ユーザー発話やコンテキストから最適なリサーチ手段を自動解決（`mode="auto"`）または明示指定（`mode` 引数）によってディスパッチします。なお HTML パーサ・ソース品質評価／RRFランキング・クエリ計画／話者名サニタイザ等の純粋補助処理は `web_research/dispatch_parts/`（`http_parsers.py` / `source_ranking.py` / `query_planning.py`）へ分割されており、`dispatch.py` から全シンボルを再エクスポートして互換性を維持しています（§203）。
 
 | モード名 (`mode`) | 説明 | 主な実行ハンドラー・連携先 |
 | :--- | :--- | :--- |
@@ -262,7 +273,9 @@ print(res["used_web"])   # True
 print(res["summary"])    # 逆画像検索API / ビジョン検証結果サマリー
 ```
 
-### 7. 文脈URL参照判定と内部SystemメモURL除外ガード (`web_research/helpers.py`)
+### 7. 文脈URL参照判定と内部SystemメモURL除外ガード (`web_research/helpers.py`, `web_research/helpers_parts/`)
+
+`web_research/helpers.py` のうち URL・ドメイン判定、抜粋抽出・IDF計算、各種発話分類・既知語キャッシュ・クエリ構築等の純粋補助処理は `web_research/helpers_parts/`（`url_and_domain.py` / `excerpt.py` / `query_and_terms.py`）へ段階分割されており、`helpers.py` から全公開名・私的補助名を再エクスポートして互換性を維持しています（§201）。
 
 返信前リサーチルール判定（`detect_reply_research_rules`）および文脈URL参照判定（`_looks_like_context_url_reference`）において、以下の多重防御ガードを配備しています：
 

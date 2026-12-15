@@ -8,6 +8,7 @@ from typing import Any, Sequence
 from front.hutaba.monitor.img2chan_posting_parts.deps import (
     filter_query_terms_by_slang,
 )
+from lib.text_utils import resolve_persona_tone_markers as _resolve_persona_tone_markers
 from front.hutaba.monitor.img2chan_posting_parts.terms_and_media import (
     _HUTABA_CONSULTATION_RE,
     _HUTABA_CONSULTATION_TERM_STOPWORDS,
@@ -234,23 +235,6 @@ def strip_premise_grounding_sentences(text: str, violations: Sequence[str]) -> s
     res = "\n".join(kept).strip()
     res = re.sub(r"([。！？!?])+[、，]+", r"\1", res)
     return re.sub(r"^[、，\s]+", "", res)
-
-
-def _resolve_persona_tone_markers(raw_val: Any) -> tuple[str, ...] | None:
-    """cfg から取得した PERSONA_TONE_MARKERS を正規化する。
-    
-    str の場合はカンマ分割、list/tuple/set の場合は文字列要素を抽出。
-    空または None の場合は None を返す。
-    """
-    if raw_val is None:
-        return None
-    if isinstance(raw_val, str):
-        items = tuple(m.strip() for m in raw_val.split(",") if m.strip())
-        return items if items else None
-    if isinstance(raw_val, (list, tuple, set)):
-        items = tuple(str(m).strip() for m in raw_val if str(m).strip())
-        return items if items else None
-    return None
 
 
 def _persona_tone_example_clause(markers: Any) -> str:

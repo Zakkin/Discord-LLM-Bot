@@ -153,7 +153,14 @@
     - `research_followups` は Discord 専用機能「後日調査フォローアップ」の保存層である。状態は `pending` → `researched` → `delivered` を基本とし、`failed` / `expired` が終端。ふたば・X からは使わない（§61）。
 28. **人間を行為者として帰属するメモリの行為者裏付け検査（§78）**:
     - 特定の人間を行為者として行為・発言・提案・持ちかけ等を帰属するメモリは、その人物自身の発言（対話相手本人なら `user_text` および同一話者の文脈行、その他の文脈話者なら文脈行のうちその話者の行。Assistant 行は `_is_assistant_context_line` で除外）による裏付けを必須とし、`fact` / `conversation_theme` 等を含めメモリ種別を問わない。
-    - `extractor.py` の `_is_ungrounded_actor_attributed_memory` により、主要トークンのいずれもその人物自身の発言に現れない場合（または非Bot直接引用部の主要トークンが本人発言に一切なく Bot 発言に存在する場合）は、`has_hallucinated_memory = True` としてスキップおよび `training_candidate` 棄却を行う。Bot 自身を行為者とするメモリ、および人物への単なる言及（話題に出ただけ等）は本検査の対象外とする。
+    - `extractor.py`（実体: `extractor_parts/actor_and_provenance.py`）の `_is_ungrounded_actor_attributed_memory` により、主要トークンのいずれもその人物自身の発言に現れない場合（または非Bot直接引用部の主要トークンが本人発言に一切なく Bot 発言に存在する場合）は、`has_hallucinated_memory = True` としてスキップおよび `training_candidate` 棄却を行う。Bot 自身を行為者とするメモリ、および人物への単なる言及（話題に出ただけ等）は本検査の対象外とする。
+29. **extractor.py の extractor_parts への段階分割（§204）**:
+    - `extractor.py` の肥大化を抑止するため、以下の通り責務を `extractor_parts/` へ段階分割し、`extractor.py` 本体を 45KB 以下に維持すること：
+      - `extractor_parts/__init__.py`: ロガー名 `"harness.agent.memory_manager.extractor"` を共有する `EXTRACTOR_LOG` を提供（循環参照防止のためモジュール名連結で構成）。
+      - `extractor_parts/filters.py`: テキスト正規化・ノイズ/下ネタ/ハルシネーション/重複/未知語/Bot単独主張フィルタ（19関数＋関連定数）および `_extract_character_names_from_config`・`_get_bot_actor_names` を集約。
+      - `extractor_parts/actor_and_provenance.py`: 人間話者の行為者帰属裏付け検査（§78）および記憶出所（provenance）決定的分類（13関数＋関連定数）。
+    - `extractor.py` には `extract_and_store_memory`・`maybe_extract_passive_channel_memory`・`get_ollama_helpers` 呼出元（`_join_context_lines` 等）を残留させ、移設済みの全関数および公開・内部定数を再エクスポートして全42関数・利用側モジュールの後方互換性を完全に維持すること。
+    - 循環 import を厳禁とし、依存方向は **`extractor_parts/filters.py` ← `extractor_parts/actor_and_provenance.py` ← `extractor.py`** の一方向のみとすること（`extractor_parts/*.py` から `memory_manager.extractor` を参照しないこと）。テストで `_extract_character_names_from_config` をモックする場合は集約先の `harness.agent.memory_manager.extractor_parts.filters._extract_character_names_from_config` をパッチ対象とすること。
 
 ---
 
@@ -166,3 +173,10 @@
   # 型検査
   PYTHONPATH=mock_libs:. mypy --config-file mypy.ini harness/agent/memory_manager
   ```
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、記憶抽出（`extractor.py`）・チャンネル要約（`summarizer.py`）・埋め込み生成・習慣/内省プロンプト等 LLM 応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論・埋め込みエンドポイントのみとし、**本番 SQLite DB や本番設定ファイル（`config_*.py`）の書き換え・外部実投稿は絶対に行わないこと**（DB 検証時は必ず一時 SQLite ファイルまたは `:memory:` を使用）。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。

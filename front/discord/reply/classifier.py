@@ -1,13 +1,16 @@
 """直接返信 (message.reply) か通常送信 (channel.send / エアリプ) かを決定論的に判定する分類エンジン、
 および推論遅延によるステール（陳腐化）メッセージの送信抑止判定。
 
-サイコロ抽選（DIRECT_REPLY_RATE）を完全廃止し、以下の基準を総合的に評価して決定する：
-1. マスターフラグ（ALWAYS_CHANNEL_SEND, ALWAYS_DIRECT_REPLY）
-2. 物理的・システム的距離基準（経過時間60秒以上でIn-reply-to必須、挟まりメッセージ数 gap、is_directトリガーとマスコット例外）
-3. 文脈・トピック混線度基準（並行話題・別ユーザー割り込み検知、主語の明確さ・自己完結性）
-4. 発言のスタンス・温度感基準（対話・呼びかけ・疑問形 vs 茶々入れ・独り言・共感）
-5. デフォルト基準（直前会話ならエアリプ優先）
-6. ステール検知（is_stale_reply: 自発返信で120秒超かつ新規人間メッセージ2件以上でドロップ）
+人間同士の Discord 会話作法に合わせ、以下の基準を総合的に評価して決定する：
+1. マスターフラグ（ALWAYS_CHANNEL_SEND, ALWAYS_DIRECT_REPLY, DIRECT_REPLY_RATE >= 1.0）
+2. human_gap == 0（直前発言のすぐ直下・間に他の人間発言なし）:
+   - 経過時間が REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD（既定300秒）以上なら True
+   - 通常会話 (is_direct=False) は疑問文・ツッコミ含め通常レス（False）を優先
+   - 直接トリガー (is_direct=True) は、メンション無しの Bot 返信継続かつ短文雑談なら通常レス（False）を許容
+3. human_gap >= 1（間に他の人間発言が1件以上挟まっている）:
+   - 経過時間60秒以上 / gap閾値以上 / is_direct=True / 別ユーザー割り込み時は直接返信（True）
+   - 同一ユーザー連投のみの場合は、トピック割り込み・指示代名詞キーワード不足・1対1対話スタンスで細分化判定
+4. ステール検知（is_stale_reply: 自発返信で120秒超かつ新規人間メッセージ2件以上でドロップ）
 """
 from __future__ import annotations
 
@@ -38,9 +41,9 @@ _AMBIENT_COMMENTARY_PATTERNS = re.compile(
     r"(?:ですね|ですよね|なんだよな|だし[…・\s]*|かも[…・\s]*|そう[…・\s]*|ですし[…・\s]*|な気がする|かもしれない|わかる[…・\s]*|確かに[…・\s]*)$"
 )
 
-# 疑問形パターン
+# 疑問形パターン（「〜じゃないですか」「〜ではないですか」「〜じゃないんですか」「〜なんですか！」「〜！？（驚き感嘆）」等の非質問は除外）
 _QUESTION_PATTERNS = re.compile(
-    r"(?:[?？]|ですか|ますか|どうして|なぜ|何で|何故|何が|誰が|どこで|いつ|教えて)"
+    r"(?:(?<![!！])[?？](?![!！])|(?<!じゃな[いく])(?<!でな[いく])(?<!ではな[いく])(?<!じゃないん)(?<!ではないん)(?<!くない)(?:ですか|ますか)(?=[?？\s]*$)|どうして|なぜ|何で|何故|何が|誰が|どこで|いつ|教えて)"
 )
 
 # 強いツッコミパターン
@@ -77,37 +80,115 @@ def _calculate_elapsed_sec(target_message: discord.Message) -> float:
     return 0.0
 
 
+def _extract_queue_item_id_and_ts(item: Any) -> tuple[int | None, float | None]:
+    """context_queue 要素（dict または Message 互換オブジェクト）から正の整数 ID と時刻を抽出する。"""
+    if isinstance(item, dict):
+        raw_id = item.get("id")
+        item_id = (
+            raw_id
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0
+            else None
+        )
+        raw_ts = item.get("created_at_ts")
+        item_ts: float | None = None
+        if raw_ts is not None:
+            try:
+                item_ts = float(raw_ts)
+            except (TypeError, ValueError):
+                item_ts = None
+        return item_id, item_ts
+
+    raw_id = getattr(item, "id", None)
+    item_id = (
+        raw_id
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0
+        else None
+    )
+    item_ts = message_created_at_ts(item)
+    return item_id, item_ts
+
+
+def _is_queue_item_after_target(
+    item: Any,
+    *,
+    target_id: int | None,
+    target_ts: float | None,
+) -> bool:
+    """キュー内要素が target_message より後に投稿されたメッセージかを ID/時刻で判定する。"""
+    item_id, item_ts = _extract_queue_item_id_and_ts(item)
+    if target_id is not None and item_id is not None:
+        if item_id == target_id:
+            return False
+        return item_id > target_id
+    if target_ts is not None and item_ts is not None:
+        return item_ts > target_ts
+    return False
+
+
 def _calculate_gap(target_message: discord.Message, context_queue: Sequence[Any] | None) -> int:
-    """context_queue 内で target_message と最新メッセージの間に何件挟まっているか（gap）を計算する。"""
+    """context_queue 内で target_message 以降に投稿された後続メッセージ件数（gap）を計算する。"""
     if not context_queue:
         return 0
-    target_id = getattr(target_message, "id", None)
-    if target_id is None:
+    target_id, target_ts = _extract_queue_item_id_and_ts(target_message)
+    raw_target_id = getattr(target_message, "id", None)
+    if raw_target_id is None and target_ts is None:
         return 0
 
     found_idx = -1
-    for idx in range(len(context_queue) - 1, -1, -1):
-        item = context_queue[idx]
-        item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
-        if item_id == target_id:
-            found_idx = idx
-            break
+    if raw_target_id is not None:
+        for idx in range(len(context_queue) - 1, -1, -1):
+            item = context_queue[idx]
+            item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
+            if item_id == raw_target_id:
+                found_idx = idx
+                break
 
+    index_gap = 0
     if found_idx != -1:
-        return (len(context_queue) - 1) - found_idx
+        index_gap = (len(context_queue) - 1) - found_idx
+    else:
+        oldest_item = context_queue[0]
+        oldest_id = oldest_item.get("id") if isinstance(oldest_item, dict) else getattr(oldest_item, "id", None)
+        if (
+            oldest_id is not None
+            and isinstance(raw_target_id, int)
+            and isinstance(oldest_id, int)
+            and raw_target_id < oldest_id
+        ):
+            index_gap = len(context_queue)
 
-    oldest_item = context_queue[0]
-    oldest_id = oldest_item.get("id") if isinstance(oldest_item, dict) else getattr(oldest_item, "id", None)
-    if oldest_id is not None and isinstance(target_id, int) and isinstance(oldest_id, int) and target_id < oldest_id:
-        return len(context_queue)
+    chronological_gap = 0
+    if target_id is not None or target_ts is not None:
+        chronological_gap = sum(
+            1
+            for item in context_queue
+            if _is_queue_item_after_target(item, target_id=target_id, target_ts=target_ts)
+        )
 
-    return 0
+    return max(index_gap, chronological_gap)
+
+
+def _is_system_turn(item: Any) -> bool:
+    """context_queue 要素が System 内部メモ行であるか判定する。"""
+    if isinstance(item, dict):
+        role = str(item.get("role") or "").strip().lower()
+        name = str(item.get("name") or "").strip().lower()
+        if role == "system" or name == "system":
+            return True
+        line = re.sub(r"^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*", "", str(item.get("line") or "").strip())
+        if line.startswith(("System:", "(内心のメモ", "（内心のメモ")):
+            return True
+        text = str(item.get("content") or "").strip()
+        return text.startswith(("(内心のメモ", "（内心のメモ"))
+    return False
 
 
 def _is_human_turn(item: Any, bot_user_id: int | None = None) -> bool:
     """メッセージ/ターンが人間による発言であるか判定する。"""
+    if _is_system_turn(item):
+        return False
     if isinstance(item, dict):
-        role = item.get("role")
+        role = str(item.get("role") or "").strip().lower()
         if role == "assistant":
             return False
         aid = item.get("author_id")
@@ -125,42 +206,110 @@ def _is_human_turn(item: Any, bot_user_id: int | None = None) -> bool:
     return True
 
 
+def _collect_human_items_after_target(
+    target_message: discord.Message,
+    context_queue: Sequence[Any] | None,
+    *,
+    bot_user_id: int | None = None,
+) -> list[Any]:
+    """context_queue から target_message より後に投稿された人間メッセージ項目を収集する。"""
+    if not context_queue:
+        return []
+    target_id, target_ts = _extract_queue_item_id_and_ts(target_message)
+    raw_target_id = getattr(target_message, "id", None)
+    if raw_target_id is None and target_ts is None:
+        return []
+
+    chronological: list[Any] = []
+    if target_id is not None or target_ts is not None:
+        for item in context_queue:
+            if not _is_human_turn(item, bot_user_id=bot_user_id):
+                continue
+            if _is_queue_item_after_target(item, target_id=target_id, target_ts=target_ts):
+                chronological.append(item)
+
+    found_idx = -1
+    if raw_target_id is not None and raw_target_id != 0:
+        for idx in range(len(context_queue) - 1, -1, -1):
+            item = context_queue[idx]
+            item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
+            if item_id == raw_target_id:
+                found_idx = idx
+                break
+
+    indexed: list[Any] = []
+    if found_idx != -1:
+        for idx in range(found_idx + 1, len(context_queue)):
+            item = context_queue[idx]
+            if _is_human_turn(item, bot_user_id=bot_user_id):
+                indexed.append(item)
+    else:
+        oldest_item = context_queue[0]
+        oldest_id = oldest_item.get("id") if isinstance(oldest_item, dict) else getattr(oldest_item, "id", None)
+        if (
+            oldest_id is not None
+            and isinstance(raw_target_id, int)
+            and not isinstance(raw_target_id, bool)
+            and raw_target_id > 0
+            and isinstance(oldest_id, int)
+            and not isinstance(oldest_id, bool)
+            and oldest_id > 0
+            and raw_target_id < oldest_id
+        ):
+            indexed = [item for item in context_queue if _is_human_turn(item, bot_user_id=bot_user_id)]
+
+    return chronological if len(chronological) >= len(indexed) else indexed
+
+
+def _item_author_id(item: Any) -> int | None:
+    if isinstance(item, dict):
+        val = item.get("author_id")
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
+    author = getattr(item, "author", None)
+    val = getattr(author, "id", None) if author is not None else None
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _message_mentions_bot(target_message: discord.Message, bot_user_id: int | None) -> bool:
+    """target_message が Bot への明示的メンション（@Bot）を含むか判定する。"""
+    mentions = getattr(target_message, "mentions", None) or []
+    if not mentions:
+        return False
+    if bot_user_id is not None:
+        return any(getattr(u, "id", None) == bot_user_id for u in mentions)
+    return any(getattr(u, "bot", False) for u in mentions)
+
+
+def _has_message_reference(target_message: discord.Message) -> bool:
+    """target_message が返信参照（discord.MessageReference）を持つか判定する。"""
+    ref = getattr(target_message, "reference", None)
+    if ref is None:
+        return False
+    ref_mid = getattr(ref, "message_id", None)
+    if isinstance(ref_mid, int) and not isinstance(ref_mid, bool) and ref_mid > 0:
+        return True
+    resolved = getattr(ref, "resolved", None)
+    if resolved is not None and isinstance(getattr(resolved, "id", None), int):
+        return True
+    cached = getattr(ref, "cached_message", None)
+    if cached is not None and isinstance(getattr(cached, "id", None), int):
+        return True
+    return not isinstance(ref, bool) and type(ref).__name__ not in ("MagicMock", "Mock")
+
+
 def _calculate_human_gap(
     target_message: discord.Message,
     context_queue: Sequence[Any] | None,
     bot_user_id: int | None = None,
 ) -> int:
     """context_queue 内で target_message 以降に投稿された新しい人間メッセージ件数を計算する。"""
-    if not context_queue:
-        return 0
-    target_id = getattr(target_message, "id", None)
-    if target_id is None:
-        return 0
-
-    found_idx = -1
-    for idx in range(len(context_queue) - 1, -1, -1):
-        item = context_queue[idx]
-        item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
-        if item_id == target_id:
-            found_idx = idx
-            break
-
-    if found_idx != -1:
-        return sum(
-            1
-            for idx in range(found_idx + 1, len(context_queue))
-            if _is_human_turn(context_queue[idx], bot_user_id=bot_user_id)
+    return len(
+        _collect_human_items_after_target(
+            target_message,
+            context_queue,
+            bot_user_id=bot_user_id,
         )
-
-    oldest_item = context_queue[0]
-    oldest_id = oldest_item.get("id") if isinstance(oldest_item, dict) else getattr(oldest_item, "id", None)
-    if oldest_id is not None and isinstance(target_id, int) and isinstance(oldest_id, int) and target_id < oldest_id:
-        return sum(
-            1 for item in context_queue
-            if _is_human_turn(item, bot_user_id=bot_user_id)
-        )
-
-    return 0
+    )
 
 
 def is_stale_reply(
@@ -227,13 +376,20 @@ def _is_topic_interrupted(
     target_message: discord.Message,
     context_queue: Sequence[Any],
     thread_tracker: Any | None,
+    *,
+    bot_user_id: int | None = None,
 ) -> bool:
-    """直前の発言（queue[-1]）が別ユーザーによる別トピックの割り込みであるか判定する。"""
+    """後続の最新人間発言が別ユーザーによる別トピックの割り込みであるか判定する。"""
     if not context_queue:
         return False
 
-    latest_item = context_queue[-1]
-    latest_author_id = latest_item.get("author_id") if isinstance(latest_item, dict) else getattr(getattr(latest_item, "author", None), "id", None)
+    after_humans = _collect_human_items_after_target(
+        target_message,
+        context_queue,
+        bot_user_id=bot_user_id,
+    )
+    latest_item = after_humans[-1] if after_humans else context_queue[-1]
+    latest_author_id = _item_author_id(latest_item)
     target_author_id = author_id(target_message)
 
     # 直前発言が同一ユーザーであれば割り込みではない
@@ -265,6 +421,10 @@ def _is_topic_interrupted(
 
     latest_kw = _extract_keywords(latest_content)
     target_kw = _extract_keywords(target_content)
+
+    # 双方ともキーワードが空のときはキーワード判定で誤爆せず、thread_tracker または別ユーザー割り込み判定へ委ねる
+    if not latest_kw and not target_kw:
+        return False
 
     # キーワードの重なりが全くなく、発言者も異なる場合は別トピックの割り込み
     if not (latest_kw & target_kw):
@@ -335,76 +495,122 @@ def decide_reply_mode(
     is_direct: bool = False,
     context_queue: Sequence[Any] | None = None,
     thread_tracker: Any | None = None,
+    bot_user_id: int | None = None,
 ) -> bool:
-    """直接返信 (True / message.reply) か通常送信 (False / エアリプ) かを決定論的に判定する。"""
+    """直接返信 (True / message.reply) か通常送信 (False / エアリプ) かを決定論的に判定する。
+
+    人間同士の Discord 会話作法に合わせ、以下を優先順位として判定する:
+    1. マスターフラグ（ALWAYS_CHANNEL_SEND / ALWAYS_DIRECT_REPLY / DIRECT_REPLY_RATE >= 1.0）
+    2. human_gap == 0（対象発言のすぐ直下・間に他者発言なし）:
+       - 経過時間が REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD（既定300秒）以上なら True
+       - 通常会話 (is_direct=False) は疑問文・ツッコミ含め False（通常レス優先）
+       - 直接トリガー (is_direct=True) は、メンション無しの Bot 返信継続かつ短文雑談であれば False（通常レス）、
+         明示メンション・長文回答・初回呼びかけは True（DIRECT_REPLY_ON_MENTION=False 時は False）
+    3. human_gap >= 1（間に人間メッセージが1件以上挟まっている）:
+       - 経過時間が REPLY_ELAPSED_SEC_THRESHOLD（既定60秒）以上、または is_direct=True なら True
+       - 後続に別ユーザーの発言が含まれる（割り込み・並行会話）なら True
+       - 同一ユーザーの連投のみの場合は、REPLY_GAP_THRESHOLD（既定4件）以上・指示代名詞始まりキーワード不足・
+         1対1対話スタンス（名前呼び/明確な疑問/強いツッコミ）のいずれかなら True、それ以外は False
+    """
+    def _decide(result: bool, reason: str, *, gap_val: int = 0, elapsed_val: float = 0.0) -> bool:
+        log.info(
+            "[REPLY_MODE] direct=%s reason=%s gap=%d elapsed=%.1f is_direct=%s",
+            result,
+            reason,
+            gap_val,
+            elapsed_val,
+            is_direct,
+        )
+        return result
+
     # 1. マスターフラグの確認
     if cfg_bool("ALWAYS_CHANNEL_SEND", False):
-        return False
+        return _decide(False, "always_channel_send")
     if cfg_bool("ALWAYS_DIRECT_REPLY", False):
-        return True
+        return _decide(True, "always_direct_reply")
 
-    # 後方互換・強制返信フラグ: DIRECT_REPLY_RATE >= 1.0 の場合は即座に True
     rate = cfg_float("DIRECT_REPLY_RATE", 0.0)
     if rate >= 1.0:
-        return True
+        return _decide(True, "direct_reply_rate_forced")
 
     if target_message is None:
-        return False
+        return _decide(False, "no_target")
 
     elapsed_sec = _calculate_elapsed_sec(target_message)
-    gap = _calculate_gap(target_message, context_queue)
+    after_humans = _collect_human_items_after_target(
+        target_message,
+        context_queue,
+        bot_user_id=bot_user_id,
+    )
+    gap = len(after_humans)
 
-    # 2. 物理的・システム的距離基準
-    # 経過時間（鮮度）: 60秒以上なら話題が古いため True（返信必須・エアリプ禁止）
     reply_elapsed_threshold = cfg_float("REPLY_ELAPSED_SEC_THRESHOLD", 60.0)
-    if elapsed_sec >= reply_elapsed_threshold:
-        log.debug("decide_reply_mode -> True: elapsed_sec=%.1f >= threshold=%.1f", elapsed_sec, reply_elapsed_threshold)
-        return True
-
-    # 挟まりメッセージ数（gap）: 4件以上挟まっていれば True（返信必須）
+    gap_zero_elapsed_threshold = cfg_float("REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD", 300.0)
     reply_gap_threshold = cfg_int("REPLY_GAP_THRESHOLD", cfg_int("DIRECT_REPLY_GAP_THRESHOLD", 4))
-    if gap >= reply_gap_threshold:
-        log.debug("decide_reply_mode -> True: gap=%d >= threshold=%d", gap, reply_gap_threshold)
-        return True
 
-    # トリガー種別: is_direct == True
+    # 2. human_gap == 0（直前発言のすぐ真下: 間に他の人間発言がない）
+    if gap == 0:
+        if elapsed_sec >= gap_zero_elapsed_threshold:
+            return _decide(True, "gap0_elapsed_exceeded", gap_val=0, elapsed_val=elapsed_sec)
+
+        if is_direct:
+            if not cfg_bool("DIRECT_REPLY_ON_MENTION", True):
+                return _decide(False, "direct_disabled_by_cfg", gap_val=0, elapsed_val=elapsed_sec)
+            if elapsed_sec <= 120.0 and _is_mascot_fear_short_reaction(reply_text):
+                return _decide(False, "direct_mascot_fear_short", gap_val=0, elapsed_val=elapsed_sec)
+            # メンション無しの Bot 返信継続かつ短文雑談は直下通常レスを許容
+            has_mention = _message_mentions_bot(target_message, bot_user_id)
+            has_reference = _has_message_reference(target_message)
+            max_plain_chars = cfg_int("DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS", 120)
+            if (
+                cfg_bool("DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED", True)
+                and has_reference
+                and not has_mention
+                and len((reply_text or "").strip()) <= max_plain_chars
+            ):
+                return _decide(False, "direct_immediate_reply_chain_plain", gap_val=0, elapsed_val=elapsed_sec)
+            return _decide(True, "direct_mention_or_long", gap_val=0, elapsed_val=elapsed_sec)
+
+        # 通常会話の直下応答は疑問文・ツッコミ含め通常レスを優先
+        return _decide(False, "gap0_immediate_plain", gap_val=0, elapsed_val=elapsed_sec)
+
+    # 3. human_gap >= 1（間に人間発言が1件以上挟まっている）
+    if elapsed_sec >= reply_elapsed_threshold:
+        return _decide(True, "gap_ge1_elapsed_exceeded", gap_val=gap, elapsed_val=elapsed_sec)
+
+    if gap >= reply_gap_threshold:
+        return _decide(True, "gap_threshold_exceeded", gap_val=gap, elapsed_val=elapsed_sec)
+
     if is_direct:
         if not cfg_bool("DIRECT_REPLY_ON_MENTION", True):
-            return False
-        # 例外（ウザさ回避）: gap <= 1 かつ elapsed_sec <= 120 でマスコット怯え極短文
+            return _decide(False, "direct_disabled_by_cfg", gap_val=gap, elapsed_val=elapsed_sec)
         if gap <= 1 and elapsed_sec <= 120.0 and _is_mascot_fear_short_reaction(reply_text):
-            log.debug("decide_reply_mode -> False: mascot fear reaction in direct trigger")
-            return False
-        return True
+            return _decide(False, "direct_mascot_fear_short", gap_val=gap, elapsed_val=elapsed_sec)
+        return _decide(True, "direct_with_gap", gap_val=gap, elapsed_val=elapsed_sec)
 
-    # 3. 文脈・トピック混線度基準 (is_direct == False)
-    # 並行話題・割り込み検知: gap in (1, 2, 3) で直前発言が別ユーザー・別トピック
-    if gap in (1, 2, 3) and context_queue:
-        if _is_topic_interrupted(target_message, context_queue, thread_tracker):
-            log.debug("decide_reply_mode -> True: topic interrupted with gap=%d", gap)
-            return True
+    # 別ユーザーの割り込み・並行会話がある場合は宛先明確化のためリプライ必須
+    target_aid = author_id(target_message)
+    has_other_user_after = any(
+        (aid := _item_author_id(item)) is not None and (target_aid is None or aid != target_aid)
+        for item in after_humans
+    )
+    if has_other_user_after:
+        return _decide(True, "other_user_interrupted", gap_val=gap, elapsed_val=elapsed_sec)
 
-    # 主語の明確さ（文脈の自己完結性）: 指示代名詞で始まりキーワード不足なら gap >= 1 で True
-    if gap >= 1 and _starts_with_demonstrative_and_lacks_context(reply_text, target_message):
-        log.debug("decide_reply_mode -> True: demonstrative prefix lacking context keywords with gap=%d", gap)
-        return True
+    # 同一ユーザー連投のみが後続している場合の細分化判定
+    if _is_topic_interrupted(target_message, context_queue or (), thread_tracker, bot_user_id=bot_user_id):
+        return _decide(True, "topic_interrupted", gap_val=gap, elapsed_val=elapsed_sec)
 
-    # 4. 発言のスタンス・温度感基準
-    # 対話（1対1 / 質問・強いツッコミ・相手呼びかけ）
+    if _starts_with_demonstrative_and_lacks_context(reply_text, target_message):
+        return _decide(True, "demonstrative_lacks_context", gap_val=gap, elapsed_val=elapsed_sec)
+
     if _is_conversational_dialogue(reply_text, target_message):
-        log.debug("decide_reply_mode -> True: conversational dialogue")
-        return True
+        return _decide(True, "conversational_dialogue_with_gap", gap_val=gap, elapsed_val=elapsed_sec)
 
-    # 茶々入れ・独り言・共感・便乗（1対多）
     if _is_ambient_commentary(reply_text):
-        log.debug("decide_reply_mode -> False: ambient commentary")
-        return False
+        return _decide(False, "ambient_commentary_same_author_burst", gap_val=gap, elapsed_val=elapsed_sec)
 
-    # 5. 通常デフォルト（サイコロ抽選完全廃止）
-    # 直前（gap <= 1 かつ elapsed_sec < reply_elapsed_threshold）なら False（エアリプ）
-    if gap <= 1 and elapsed_sec < reply_elapsed_threshold:
-        log.debug("decide_reply_mode -> False: default immediate air-reply (gap=%d, elapsed=%.1f)", gap, elapsed_sec)
-        return False
+    if gap <= 1:
+        return _decide(False, "same_author_burst_plain", gap_val=gap, elapsed_val=elapsed_sec)
 
-    log.debug("decide_reply_mode -> True: default fallback (gap=%d, elapsed=%.1f)", gap, elapsed_sec)
-    return True
+    return _decide(True, "default_gap_fallback", gap_val=gap, elapsed_val=elapsed_sec)

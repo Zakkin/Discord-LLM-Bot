@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
-import json
 import logging
 import random
 import re
@@ -16,12 +14,6 @@ from collections import deque
 from typing import Any, Literal, TYPE_CHECKING
 
 import discord
-
-
-async def _safe_await(val: Any) -> Any:
-    if inspect.isawaitable(val):
-        return await val
-    return val
 
 from lib.config_utils import (
     cfg,
@@ -54,6 +46,40 @@ from harness.agent.prompt_parser.prompt_manager.system_prompts import (
 )
 from harness.agent.prompt_parser.prompt_manager.user_interest_logic import format_user_interests_for_prompt
 from harness.agent.tool_registry.web_research.dispatch import research_dispatch
+from harness.agent.orchestrator.proactive_parts.helpers import (
+    PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS,
+    PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS,
+    PROACTIVE_CANDIDATE_COMPARE_KIND,
+    PROACTIVE_CANDIDATE_COMPARE_SCOPE,
+    PROACTIVE_CANDIDATE_COMPARE_SOURCE_REF,
+    PROACTIVE_CANDIDATE_COMPARE_SUMMARY_MAX_CHARS,
+    PROACTIVE_EPISODE_ALL_LABELS,
+    PROACTIVE_EPISODE_DEFAULT_LABEL,
+    PROACTIVE_EPISODE_FETCH_LIMIT,
+    PROACTIVE_EPISODE_SOURCE_LABEL_MAP,
+    PROACTIVE_EPISODE_SUMMARY_MARKER,
+    PROACTIVE_EPISODE_SUMMARY_SUFFIX_NO_TOPIC,
+    PROACTIVE_EPISODE_SUMMARY_SUFFIX_WITH_TOPIC,
+    PROACTIVE_EPISODE_TAGS,
+    PROACTIVE_EPISODE_WHAT_PREFIXES,
+    _build_candidate_compare_detail,
+    _episode_field,
+    _extract_compound_words,
+    _extract_episode_tag_set,
+    _extract_semantic_tokens,
+    _max_similarity_against_recent,
+    _safe_await,
+    calculate_utterance_similarity,
+    get_other_channel_message_counts,
+    is_normal_reply_active,
+    is_proactive_episode,
+    mark_normal_reply_active,
+    mark_normal_reply_inactive,
+    record_other_channel_message,
+    reset_other_channel_message_count,
+    select_best_proactive_candidate,
+)
+from harness.agent.orchestrator.proactive_parts.prompts_mixin import _ProactivePartsMixin
 
 log = logging.getLogger("harness.agent.orchestrator.proactive")
 
@@ -64,40 +90,7 @@ SpontaneousSource = Literal["memory", "x", "img", "user_interest"]
 # =============================================================================
 DEFAULT_PROACTIVE_FAILURE_BACKOFF_BASE_SEC = 30 * 60.0
 DEFAULT_PROACTIVE_FAILURE_BACKOFF_MAX_SEC = 6 * 3600.0
-
-# =============================================================================
-# 自発発言エピソード記憶の識別定数・判定 (§83)
-# =============================================================================
-PROACTIVE_EPISODE_SOURCE_LABEL_MAP: dict[str, str] = {
-    "img": "ふたばIMGスレッド",
-    "x": "Xタイムライン",
-    "user_interest": "ユーザー関心事",
-    "memory": "最近の関心題材",
-}
-PROACTIVE_EPISODE_DEFAULT_LABEL = "自発的な話題"
-PROACTIVE_EPISODE_ALL_LABELS: tuple[str, ...] = (
-    *PROACTIVE_EPISODE_SOURCE_LABEL_MAP.values(),
-    PROACTIVE_EPISODE_DEFAULT_LABEL,
-)
-PROACTIVE_EPISODE_SUMMARY_SUFFIX_WITH_TOPIC = "をきっかけに、自発的に話題を振った。"
-PROACTIVE_EPISODE_SUMMARY_SUFFIX_NO_TOPIC = "から自発的に話題を振った。"
-PROACTIVE_EPISODE_SUMMARY_MARKER = "自発的に話題を振った"
-PROACTIVE_EPISODE_TAGS: tuple[str, ...] = ("proactive", "spontaneous")
-PROACTIVE_EPISODE_WHAT_PREFIXES: tuple[str, ...] = tuple(
-    f"情報源: {lbl}" for lbl in PROACTIVE_EPISODE_ALL_LABELS
-)
-PROACTIVE_EPISODE_FETCH_LIMIT = 15
-
-# =============================================================================
-# 第4段階: 自発発言の候補比較選定定数 (§166)
-# =============================================================================
 DEFAULT_PROACTIVE_CANDIDATE_COUNT = 3
-PROACTIVE_CANDIDATE_COMPARE_SCOPE = "proactive_discord"
-PROACTIVE_CANDIDATE_COMPARE_KIND = "candidate_compare"
-PROACTIVE_CANDIDATE_COMPARE_SOURCE_REF = "stage4"
-PROACTIVE_CANDIDATE_COMPARE_SUMMARY_MAX_CHARS = 400
-PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS = 800
-PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS = 80
 
 
 def _safe_cfg_float(name: str, default: float) -> float:
@@ -133,198 +126,6 @@ def calculate_proactive_failure_backoff_sec(
         return 0.0
     exponent = min(failures - 1, 30)
     return min(resolved_base * (2 ** exponent), resolved_max)
-
-
-def _episode_field(ep: Any, key: str) -> Any:
-    return ep.get(key) if isinstance(ep, dict) else getattr(ep, key, None)
-
-
-def _extract_episode_tag_set(ep: Any) -> set[str]:
-    """エピソードの tags / tags_json / key_topics から小文字タグ集合を抽出する。"""
-    tag_set: set[str] = set()
-    for field_name in ("tags", "tags_json", "key_topics"):
-        raw = _episode_field(ep, field_name)
-        if not raw:
-            continue
-        if isinstance(raw, (list, tuple, set)):
-            for item in raw:
-                t = str(item or "").strip().lower()
-                if t:
-                    tag_set.add(t)
-        elif isinstance(raw, str):
-            stripped = raw.strip()
-            if stripped.startswith("["):
-                try:
-                    parsed = json.loads(stripped)
-                    if isinstance(parsed, list):
-                        for item in parsed:
-                            t = str(item or "").strip().lower()
-                            if t:
-                                tag_set.add(t)
-                        continue
-                except Exception:
-                    pass
-            for part in stripped.split(","):
-                t = part.strip().lower()
-                if t:
-                    tag_set.add(t)
-    return tag_set
-
-
-def is_proactive_episode(ep: Any) -> bool:
-    """エピソード記憶が自発発言（_store_proactive_episode_memory）由来かを判定する。"""
-    if ep is None:
-        return False
-
-    tags = _extract_episode_tag_set(ep)
-    if any(tag in tags for tag in PROACTIVE_EPISODE_TAGS):
-        return True
-
-    summary = str(_episode_field(ep, "summary") or "").strip()
-    if summary:
-        if (
-            PROACTIVE_EPISODE_SUMMARY_SUFFIX_WITH_TOPIC in summary
-            or PROACTIVE_EPISODE_SUMMARY_SUFFIX_NO_TOPIC in summary
-        ):
-            return True
-        if summary.startswith(PROACTIVE_EPISODE_ALL_LABELS) and PROACTIVE_EPISODE_SUMMARY_MARKER in summary:
-            return True
-
-    what_text = str(_episode_field(ep, "what") or "").strip()
-    if what_text:
-        first_line = what_text.splitlines()[0].strip()
-        if first_line in PROACTIVE_EPISODE_WHAT_PREFIXES:
-            return True
-
-    return False
-
-
-def _extract_semantic_tokens(text: str) -> set[str]:
-    """意味を表す概念トークン（個々の漢字、カタカナ語、英数字語）を抽出する。"""
-    kanji = set(re.findall(r"[\u4e00-\u9fff]", text))
-    katakana = set(re.findall(r"[ァ-ヶー]{2,}", text))
-    alnum = set(re.findall(r"[a-zA-Z0-9]{2,}", text.lower()))
-    return kanji | katakana | alnum
-
-
-def _extract_compound_words(text: str) -> set[str]:
-    """2文字以上の実質語（漢字熟語、カタカナ語、英数字語）を抽出する。"""
-    return set(re.findall(r"[\u4e00-\u9fff]{2,}|[ァ-ヶー]{2,}|[a-zA-Z0-9]{2,}", text.lower()))
-
-
-def calculate_utterance_similarity(text1: str, text2: str) -> float:
-    """2つの発話テキスト間の意味的・語句的類似度（0.0〜1.0）を算出する。
-
-    BAN-94対応: 直近のBot自身の発言と酷似した話題の再発話（鍋物・独白重複等）を検知する。
-    """
-    t1 = str(text1 or "").strip()
-    t2 = str(text2 or "").strip()
-    if not t1 or not t2:
-        return 0.0
-
-    n1 = _normalize_compare_text(t1)
-    n2 = _normalize_compare_text(t2)
-    if not n1 or not n2:
-        return 0.0
-    if n1 == n2:
-        return 1.0
-
-    # 包含判定（短い方が8文字以上で丸ごと含まれる）
-    if len(n1) >= 8 and len(n2) >= 8:
-        if n1 in n2 or n2 in n1:
-            return 0.95
-
-    # 文字 bi-gram による Dice係数 & Overlap係数
-    bg1 = {n1[i : i + 2] for i in range(len(n1) - 1)} if len(n1) >= 2 else {n1}
-    bg2 = {n2[i : i + 2] for i in range(len(n2) - 1)} if len(n2) >= 2 else {n2}
-    common_bg = bg1 & bg2
-    dice = (2.0 * len(common_bg)) / (len(bg1) + len(bg2)) if (bg1 and bg2) else 0.0
-    overlap = len(common_bg) / min(len(bg1), len(bg2)) if (bg1 and bg2) else 0.0
-
-    # 概念トークン（表意文字の漢字、カタカナ語、英数字語）による一致率
-    tk1 = _extract_semantic_tokens(t1)
-    tk2 = _extract_semantic_tokens(t2)
-    common_tk = tk1 & tk2
-    tk_overlap = len(common_tk) / min(len(tk1), len(tk2)) if (tk1 and tk2) else 0.0
-
-    # 熟語キーワード（2文字以上の漢字・カタカナ・英数字）
-    kw1 = _extract_compound_words(t1)
-    kw2 = _extract_compound_words(t2)
-    common_kw = kw1 & kw2
-    kw_overlap = len(common_kw) / min(len(kw1), len(kw2)) if (kw1 and kw2) else 0.0
-
-    score = dice
-    if len(common_bg) >= 6 and overlap > score:
-        score = max(score, overlap)
-    if len(common_tk) >= 2 and tk_overlap >= 0.5:
-        if dice >= 0.15 or tk_overlap >= 0.60:
-            score = max(score, tk_overlap)
-    if common_kw:
-        if kw_overlap >= 0.5 and (dice >= 0.15 or tk_overlap >= 0.5):
-            score = max(score, max(kw_overlap, 0.60))
-        elif len(common_kw) >= 2:
-            score = max(score, max(kw_overlap, 0.65))
-    return score
-
-
-def _max_similarity_against_recent(candidate: str, recent_utterances: list[str]) -> float:
-    """候補文と直近のBot自身の発言群との最大類似度（0.0〜1.0）を算出する。"""
-    if not recent_utterances:
-        return 0.0
-    max_sim = 0.0
-    for prev in recent_utterances:
-        sim = calculate_utterance_similarity(candidate, prev)
-        if sim > max_sim:
-            max_sim = sim
-    return max_sim
-
-
-def select_best_proactive_candidate(
-    passed_candidates: list[tuple[int, str]],
-    recent_utterances: list[str],
-) -> tuple[int, str]:
-    """検証を通過した候補群 (生成index, 本文) から最大類似度が最小の1件を選ぶ（同点は生成順優先）。"""
-    best_idx, best_text = passed_candidates[0]
-    if len(passed_candidates) == 1:
-        return best_idx, best_text
-    best_sim = _max_similarity_against_recent(best_text, recent_utterances)
-    for idx, text in passed_candidates[1:]:
-        sim = _max_similarity_against_recent(text, recent_utterances)
-        if sim < best_sim:
-            best_sim = sim
-            best_idx = idx
-            best_text = text
-    return best_idx, best_text
-
-
-def _build_candidate_compare_detail(
-    candidates_meta: list[dict[str, str]],
-    chosen: int,
-) -> str:
-    """candidate_compare の detail JSON（最大800字）を常に有効な JSON として構築する。"""
-    for head_limit in (PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS, 40, 20, 10, 0):
-        payload: dict[str, Any] = {
-            "scope": PROACTIVE_CANDIDATE_COMPARE_SCOPE,
-            "chosen": chosen,
-            "candidates": [
-                {
-                    "head": str(item.get("head") or "")[:head_limit],
-                    "verdict": str(item.get("verdict") or "rejected")[:32],
-                }
-                for item in candidates_meta
-            ],
-        }
-        serialized = json.dumps(payload, ensure_ascii=False)
-        if len(serialized) <= PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS:
-            return serialized
-    return json.dumps(
-        {
-            "scope": PROACTIVE_CANDIDATE_COMPARE_SCOPE,
-            "chosen": chosen,
-            "candidates": [],
-        },
-        ensure_ascii=False,
-    )[:PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS]
 
 
 def _build_topic_prompt() -> str:
@@ -389,35 +190,6 @@ def roll_spontaneous_dice(
     return hit
 
 
-def get_other_channel_message_counts(target: Any) -> dict[int, int]:
-    """サブチャンネルの未返信メッセージカウント辞書を取得する。"""
-    if target is None:
-        return {}
-    counts = getattr(target, "_other_channel_message_counts", None)
-    if counts is None or not isinstance(counts, dict):
-        counts = {}
-        with contextlib.suppress(Exception):
-            setattr(target, "_other_channel_message_counts", counts)
-    return counts
-
-
-def record_other_channel_message(target: Any, cid: int | None) -> int:
-    """サブチャンネルでのユーザー発言を記録し、現在の未返信メッセージ数を返す。"""
-    if target is None or cid is None:
-        return 0
-    counts = get_other_channel_message_counts(target)
-    counts[cid] = counts.get(cid, 0) + 1
-    return counts[cid]
-
-
-def reset_other_channel_message_count(target: Any, cid: int | None) -> None:
-    """サブチャンネルでBotが返信エンキュー/送信した際、未返信メッセージ数を0にリセットしてクールダウンを開始する。"""
-    if target is None or cid is None:
-        return
-    counts = get_other_channel_message_counts(target)
-    counts[cid] = 0
-
-
 def should_respond_in_other_channel(
     cid: int | None = None,
     target: Any | None = None,
@@ -467,84 +239,12 @@ def should_respond_in_other_channel(
     return res
 
 
-def is_normal_reply_active(target: Any, cid: int | None) -> bool:
-    """指定チャンネルで通常返信がアクティブ（処理中またはキュー内待機中）か確認する。"""
-    if target is None or cid is None:
-        return False
-    active_cids = getattr(target, "_active_normal_reply_cids", None)
-    return bool(active_cids is not None and cid in active_cids)
-
-
-def mark_normal_reply_active(
-    target: Any,
-    cid: int | None,
-    *,
-    is_other_channel: bool = False,
-) -> bool:
-    """通常返信をアクティブとしてマークする。
-
-    既にアクティブな場合は False を返し重複エンキューを抑止する。
-    アクティブ化に成功し、is_other_channel=True の場合は未返信メッセージ数を即座にリセットする。
-    """
-    if target is None or cid is None:
-        return True
-    active_cids = getattr(target, "_active_normal_reply_cids", None)
-    if active_cids is None or not isinstance(active_cids, set):
-        active_cids = set()
-        with contextlib.suppress(Exception):
-            setattr(target, "_active_normal_reply_cids", active_cids)
-
-    if cid in active_cids:
-        log.info(
-            "TRACE on_message: normal reply already active/queued for channel=%s drop channel=%s",
-            cid, cid,
-        )
-        return False
-
-    active_cids.add(cid)
-    if is_other_channel:
-        reset_other_channel_message_count(target, cid)
-        log.info("TRACE on_message: reset other channel message count on normal reply enqueue cid=%s", cid)
-    return True
-
-
-def mark_normal_reply_inactive(target: Any, cid: int | None) -> None:
-    """通常返信のアクティブ状態を解除する。"""
-    if target is None or cid is None:
-        return
-    active_cids = getattr(target, "_active_normal_reply_cids", None)
-    if active_cids is not None and isinstance(active_cids, set):
-        active_cids.discard(cid)
-
-
-if TYPE_CHECKING:
-    from ollama_bot.ollama_chat_.ollama_chat_types import OllamaChatProtocol
-    _AgentProactiveBase = OllamaChatProtocol
-else:
-    _AgentProactiveBase = object
-
-
-class AgentProactiveMixin(_AgentProactiveBase):
+class AgentProactiveMixin(_ProactivePartsMixin):
     """自発的発言制御Mixin"""
 
     _proactive_consecutive_failures: int = 0
     _proactive_last_attempt_ts: float = 0.0
     _last_proactive_sanitize_reason: str = ""
-
-    def _get_proactive_failure_state(self) -> tuple[int, float]:
-        raw_failures = getattr(self, "_proactive_consecutive_failures", 0)
-        failures = (
-            raw_failures
-            if isinstance(raw_failures, int) and not isinstance(raw_failures, bool)
-            else 0
-        )
-        raw_last_ts = getattr(self, "_proactive_last_attempt_ts", 0.0)
-        last_ts = (
-            float(raw_last_ts)
-            if isinstance(raw_last_ts, (int, float)) and not isinstance(raw_last_ts, bool)
-            else 0.0
-        )
-        return max(failures, 0), max(last_ts, 0.0)
 
     async def _record_proactive_attempt_failure(self) -> int:
         async with self._emotion_lock:
@@ -560,39 +260,9 @@ class AgentProactiveMixin(_AgentProactiveBase):
             if update_attempt_ts:
                 self._proactive_last_attempt_ts = time.time()
 
-    @property
-    def active_normal_reply_cids(self) -> set[int]:
-        """アクティブな通常返信のチャンネルID集合を取得する。"""
-        active = getattr(self, "_active_normal_reply_cids", None)
-        if active is None or not isinstance(active, set):
-            active = set()
-            with contextlib.suppress(Exception):
-                setattr(self, "_active_normal_reply_cids", active)
-        return active
-
-    def is_normal_reply_active(self, cid: int | None) -> bool:
-        """指定チャンネルで通常返信がアクティブか判定する。"""
-        return is_normal_reply_active(self, cid)
-
-    def mark_normal_reply_active(self, cid: int | None, *, is_other_channel: bool = False) -> bool:
-        """指定チャンネルの通常返信をアクティブとしてマークする（重複時はFalse）。"""
-        return mark_normal_reply_active(self, cid, is_other_channel=is_other_channel)
-
-    def mark_normal_reply_inactive(self, cid: int | None) -> None:
-        """指定チャンネルの通常返信アクティブ状態を解除する。"""
-        mark_normal_reply_inactive(self, cid)
-
     def should_respond_in_other_channel(self, cid: int | None = None, message_count: int | None = None) -> bool:
         """サブチャンネル自発返信の判定を行う。"""
         return should_respond_in_other_channel(cid=cid, target=self, message_count=message_count)
-
-    def record_other_channel_message(self, cid: int | None) -> int:
-        """サブチャンネルでのメッセージを受信記録する。"""
-        return record_other_channel_message(self, cid)
-
-    def reset_other_channel_message_count(self, cid: int | None) -> None:
-        """サブチャンネルの未返信メッセージ数をリセットする。"""
-        reset_other_channel_message_count(self, cid)
 
     async def _build_proactive_channel_context_block(
         self,
@@ -777,69 +447,6 @@ class AgentProactiveMixin(_AgentProactiveBase):
 
         return prompt
 
-    def _build_proactive_x_timeline_prompt(
-        self,
-        timeline_block: str,
-        *,
-        channel_context_block: str = "",
-    ) -> str:
-        parts = [
-            "Xのタイムラインで見かけた投稿をきっかけにして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
-            "投稿本文の丸写しや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[Xタイムライン直近投稿]",
-            timeline_block,
-            "",
-            "※最重要ルール:",
-            "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
-            "必ず一人称で、相手に直接話しかける自然なセリフだけを出力してください。",
-        ]
-        if channel_context_block:
-            parts.extend(["", channel_context_block])
-        return "\n".join(parts)
-
-    def _build_proactive_img_prompt(
-        self,
-        catalog_block: str,
-        *,
-        channel_context_block: str = "",
-    ) -> str:
-        parts = [
-            "ふたば☆ちゃんねるのIMG掲示板で見かけた面白いスレッドを材料にして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
-            "スレッドの丸写しや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[IMG 勢い上位スレッド]",
-            catalog_block,
-            "",
-            "※最重要ルール:",
-            "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
-            "必ず一人称で、相手に直接話しかける自然なセリフだけを出力してください。",
-        ]
-        if channel_context_block:
-            parts.extend(["", channel_context_block])
-        return "\n".join(parts)
-
-    def _build_proactive_user_interest_prompt(
-        self,
-        interest_block: str,
-        *,
-        channel_context_block: str = "",
-    ) -> str:
-        parts = [
-            "サーバーのメンバーが以前興味を持っていた話題をきっかけにして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
-            "分析結果の読み上げや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[サーバーメンバーの関心事]",
-            interest_block,
-            "",
-            "※最重要ルール:",
-            "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
-            "必ず一人称で、相手に直接話しかける自然なセリフだけを出力してください。",
-        ]
-        if channel_context_block:
-            parts.extend(["", channel_context_block])
-        return "\n".join(parts)
-
     def _proactive_num_predict(self) -> int | None:
         configured = cfg_int("AGENT_PROACTIVE_NUM_PREDICT", 0)
         if configured > 0:
@@ -865,40 +472,6 @@ class AgentProactiveMixin(_AgentProactiveBase):
     def _proactive_timeout_sec(self) -> float:
         return max(cfg_float("AGENT_PROACTIVE_TIMEOUT_SEC", 120.0), 10.0)
 
-    async def _resolve_proactive_channel(
-        self,
-        channel_id_value: int,
-    ) -> discord.TextChannel | discord.Thread | None:
-        channel = self.bot.get_channel(channel_id_value)
-        if isinstance(channel, (discord.TextChannel, discord.Thread)):
-            return channel
-
-        fetch_channel = getattr(self.bot, "fetch_channel", None)
-        if callable(fetch_channel):
-            try:
-                fetched = await fetch_channel(channel_id_value)
-            except Exception as e:
-                log.warning("proactive channel fetch failed channel_id=%s err=%r", channel_id_value, e)
-            else:
-                if isinstance(fetched, (discord.TextChannel, discord.Thread)):
-                    return fetched
-                log.warning(
-                    "proactive channel fetch returned unsupported type channel_id=%s type=%s",
-                    channel_id_value,
-                    type(fetched).__name__,
-                )
-                return None
-
-        if channel is None:
-            log.warning("proactive channel is not cached channel_id=%s", channel_id_value)
-        else:
-            log.warning(
-                "proactive channel has unsupported cached type channel_id=%s type=%s",
-                channel_id_value,
-                type(channel).__name__,
-            )
-        return None
-
     def _record_proactive_reply(self, reply: str) -> None:
         """送信した自発発話を内部キャッシュに記録する。"""
         cleaned = str(reply or "").strip()
@@ -910,66 +483,6 @@ class AgentProactiveMixin(_AgentProactiveBase):
             with contextlib.suppress(Exception):
                 setattr(self, "_recent_proactive_replies", cache)
         cache.append(cleaned)
-
-    def _get_recent_assistant_utterances(
-        self,
-        channel_id: int | None = None,
-        limit: int = 5,
-    ) -> list[str]:
-        """直近のBot自身の発言リスト（自発発話キャッシュおよびチャンネルコンテキスト）を取得する。"""
-        utterances: list[str] = []
-        max_limit = max(int(limit or 5), 1)
-
-        # 1. 内部の自発発話キャッシュから取得
-        recent_proactive = getattr(self, "_recent_proactive_replies", None)
-        if isinstance(recent_proactive, (list, deque)):
-            for r in reversed(list(recent_proactive)):
-                text = str(r or "").strip()
-                if text and text not in utterances:
-                    utterances.append(text)
-                if len(utterances) >= max_limit:
-                    return utterances
-
-        # 2. channel_context_cache からBot発言を抽出
-        cache = getattr(self, "channel_context_cache", None)
-        if isinstance(cache, dict):
-            bot_user = getattr(getattr(self, "bot", None), "user", None)
-            bot_uid_val = getattr(bot_user, "id", None)
-            cids: list[int] = []
-            if channel_id is not None and channel_id in cache:
-                cids.append(channel_id)
-            else:
-                cids.extend(list(cache.keys()))
-
-            for cid in cids:
-                turns = list(cache.get(cid) or [])
-                for turn in reversed(turns):
-                    if not isinstance(turn, dict):
-                        continue
-                    role = str(turn.get("role") or "").lower()
-                    author_id = turn.get("author_id")
-                    name = str(turn.get("name") or "").lower()
-
-                    is_bot = (
-                        role == "assistant"
-                        or (bot_uid_val is not None and author_id == bot_uid_val)
-                        or (name in ("assistant", "ai", "bot") and role != "user")
-                    )
-                    if is_bot:
-                        content = str(turn.get("content") or "").strip()
-                        if not content:
-                            line = str(turn.get("line") or "").strip()
-                            if ":" in line:
-                                content = line.split(":", 1)[1].strip()
-                            elif "：" in line:
-                                content = line.split("：", 1)[1].strip()
-                            else:
-                                content = line
-                        if content and content not in utterances:
-                            utterances.append(content)
-                        if len(utterances) >= max_limit:
-                            return utterances
-        return utterances
 
     def _is_proactive_reply_duplicate(
         self,
@@ -1039,74 +552,6 @@ class AgentProactiveMixin(_AgentProactiveBase):
             return True
         return False
 
-    async def _sanitize_proactive_reply_with_reason(
-        self,
-        reply: str,
-        *,
-        channel_id: int | None = None,
-        recent_replies: list[str] | None = None,
-    ) -> tuple[str, str]:
-        raw_text = str(reply or "")
-        cleaned = extract_first_user_facing_reply(raw_text)
-        if not cleaned or looks_like_abnormal_assistant_reply(cleaned):
-            cleaned = sanitize_generated_reply(raw_text).strip()
-            if looks_like_abnormal_assistant_reply(cleaned):
-                return "", "abnormal"
-        if not cleaned:
-            return "", "empty"
-
-        # BAN-94: 直近のBot自身の発言と酷似している場合はリジェクト
-        if self._is_proactive_reply_duplicate(cleaned, channel_id=channel_id, recent_replies=recent_replies):
-            return "", "duplicate"
-
-        # §138: 台帳ベース（全フロント・直近24時間）の既出話題と重複している場合はリジェクト
-        if await self._is_proactive_reply_discussed_topic(cleaned):
-            return "", "discussed_topic"
-
-        return cleaned, "ok"
-
-    async def _sanitize_proactive_reply(
-        self,
-        reply: str,
-        *,
-        channel_id: int | None = None,
-        recent_replies: list[str] | None = None,
-    ) -> str:
-        cleaned, reason = await self._sanitize_proactive_reply_with_reason(
-            reply,
-            channel_id=channel_id,
-            recent_replies=recent_replies,
-        )
-        with contextlib.suppress(Exception):
-            setattr(self, "_last_proactive_sanitize_reason", reason)
-        return cleaned
-
-    async def _validate_proactive_candidate(
-        self,
-        raw_reply: str,
-        *,
-        channel_id: int | None = None,
-        recent_replies: list[str] | None = None,
-    ) -> tuple[str, str]:
-        """候補下書きを既存の _sanitize_proactive_reply に通し、(通過本文, verdict) を返す（fail-open）。"""
-        with contextlib.suppress(Exception):
-            setattr(self, "_last_proactive_sanitize_reason", "")
-        try:
-            cleaned = await self._sanitize_proactive_reply(
-                raw_reply,
-                channel_id=channel_id,
-                recent_replies=recent_replies,
-            )
-        except Exception as e:
-            log.warning("proactive candidate validation failed (fail-open): %r", e)
-            return "", "sanitize_error"
-        if cleaned:
-            return cleaned, "ok"
-        reason = str(getattr(self, "_last_proactive_sanitize_reason", "") or "").strip()
-        if not reason:
-            reason = "empty" if not str(raw_reply or "").strip() else "rejected"
-        return "", reason
-
     def _choose_proactive_candidate(
         self,
         passed: list[tuple[int, str]],
@@ -1167,117 +612,6 @@ class AgentProactiveMixin(_AgentProactiveBase):
             )
         except Exception as e:
             log.warning("proactive candidate_compare record failed (fail-open): %r", e)
-
-    async def _collect_proactive_candidates(
-        self,
-        prompt: str,
-        *,
-        system_prompt: str,
-        source: str,
-        candidate_count: int,
-        channel_id: int | None = None,
-        recent_replies: list[str] | None = None,
-    ) -> tuple[list[dict[str, str]], list[tuple[int, str]]]:
-        """最大 candidate_count 本の自発発言下書きを生成し、既存検証を通した候補を集める。"""
-        prompt_with_suffix = append_chat_reply_output_suffix(prompt)
-        retry_prompt = build_output_only_retry_prompt(prompt)
-        candidates_meta: list[dict[str, str]] = []
-        passed: list[tuple[int, str]] = []
-
-        for idx in range(candidate_count):
-            use_retry_prompt = idx > 0 and not passed
-            call_prompt = retry_prompt if use_retry_prompt else prompt_with_suffix
-            call_num_predict = (
-                self._proactive_retry_num_predict()
-                if use_retry_prompt
-                else self._proactive_num_predict()
-            )
-            stage = "retry" if use_retry_prompt else "initial"
-            try:
-                raw_reply = await self._call_model(
-                    call_prompt,
-                    system_prompt=system_prompt,
-                    num_predict=call_num_predict,
-                    timeout_sec=self._proactive_timeout_sec(),
-                )
-            except Exception as e:
-                log.warning(
-                    "proactive candidate generation failed (fail-open) source=%s idx=%d err=%r",
-                    source,
-                    idx,
-                    e,
-                )
-                continue
-
-            cleaned, verdict = await self._validate_proactive_candidate(
-                raw_reply,
-                channel_id=channel_id,
-                recent_replies=recent_replies,
-            )
-            display_text = cleaned if cleaned else str(raw_reply or "").strip()
-            cand_idx = len(candidates_meta)
-            candidates_meta.append({
-                "head": display_text[:PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS],
-                "verdict": verdict,
-                "display_text": display_text,
-            })
-            if cleaned:
-                passed.append((cand_idx, cleaned))
-            else:
-                log.warning(
-                    "proactive reply unusable source=%s stage=%s idx=%d verdict=%s raw=%r",
-                    source,
-                    stage,
-                    idx,
-                    verdict,
-                    truncate_text(str(raw_reply or ""), 240),
-                )
-
-        return candidates_meta, passed
-
-    async def _generate_single_proactive_reply(
-        self,
-        prompt: str,
-        *,
-        system_prompt: str,
-        source: str,
-        channel_id: int | None = None,
-        recent_replies: list[str] | None = None,
-    ) -> str:
-        prompt_with_suffix = append_chat_reply_output_suffix(prompt)
-        raw_reply = await self._call_model(
-            prompt_with_suffix,
-            system_prompt=system_prompt,
-            num_predict=self._proactive_num_predict(),
-            timeout_sec=self._proactive_timeout_sec(),
-        )
-        cleaned = await self._sanitize_proactive_reply(raw_reply, channel_id=channel_id, recent_replies=recent_replies)
-        if cleaned:
-            return cleaned
-
-        log.warning(
-            "proactive reply unusable source=%s stage=initial raw=%r",
-            source,
-            truncate_text(str(raw_reply or ""), 240),
-        )
-
-        retry_prompt = build_output_only_retry_prompt(prompt)
-        retried = await self._call_model(
-            retry_prompt,
-            system_prompt=system_prompt,
-            num_predict=self._proactive_retry_num_predict(),
-            timeout_sec=self._proactive_timeout_sec(),
-        )
-        cleaned = await self._sanitize_proactive_reply(retried, channel_id=channel_id, recent_replies=recent_replies)
-        if cleaned:
-            return cleaned
-
-        log.warning(
-            "proactive reply unusable source=%s stage=retry raw=%r",
-            source,
-            truncate_text(str(retried or ""), 240),
-        )
-        return ""
 
     async def _generate_proactive_reply(
         self,

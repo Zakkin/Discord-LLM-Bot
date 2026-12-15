@@ -150,9 +150,9 @@
     - `sing.py` における歌詞検索では、Chrome MCP ブラウザ検索（優先）と HTTP 直接検索（フォールバック）を自動切り替えること。
     - 検索クエリは「完全一致曲名 歌詞」「アーティスト名 曲名 歌詞」「読点・記号置換」など多角的に生成（`_generate_singing_search_queries`）し、検索ノイズ（目次アンカー等）を排除した多重防御抽出を行うこと。
 
-26. **【ステール（陳腐化）メッセージ送信抑止ガードと60秒以上遅延返信の直接返信強制（項目73, 116）】**:
+26. **【ステール（陳腐化）メッセージ送信抑止ガードと遅延返信の直接返信強制（項目73, 116 / §95更新）】**:
     - 外部調査（Chrome MCP）やLLM推論遅延に伴い、返信が生成されるまでにチャンネル上で会話が進行した場合のステールガードを徹底すること。自発返信で120秒超かつ新規人間メッセージ2件以上の場合はメッセージを破棄して話題の割り込み・遅延投稿を防止すること。
-    - 60秒以上経過した遅延返信においては、エアリプ（誰宛てかわからない通常発言）を禁止し、元の発言への明示的な In-reply-to（直接返信 `message.reply`）を強制して対話の流れを保護すること。
+    - 間に人間発言が挟まった遅延返信（`human_gap >= 1`）では60秒以上（`REPLY_ELAPSED_SEC_THRESHOLD`）、直下応答（`human_gap == 0`）では300秒以上（`REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD`）経過した場合に、エアリプを禁止し元の発言への明示的な In-reply-to（直接返信 `message.reply`）を強制して対話の流れを保護すること（詳細: §95）。
 
 27. **【`[HH:MM]` タイムスタンプ話者分割および検索クエリサニタイズ（BAN-163, BAN-174）】**:
     - 会話履歴（`context_lines`）から話者名を抽出する際、`[22:00] 話者名: 本文` のような先頭タイムスタンプ `^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*` を除去してからコロン分割し、話者名が `[22` などに誤分割される不具合を防止すること。
@@ -433,7 +433,7 @@
 - **検査トリガーの拡張 (`assess_reply_risk`):**
   - 任意引数 `user_text: str | None = None` を追加する（`None` の場合は `context_lines` から `current_speaker` の最新発言本文を抽出。既存呼び出し側は変更せず動作）。
   - 既存の4トリガーに加え、検査起動専用の決定的トリガーとして以下4つを追加する（トリガー単独での違反確定・送信阻止は行わず、`inspect_reply_semantics` の結果と `ok` に委ねる）:
-    1. **`self_projection_risk`（トリガー5）**: `reply_text` が一人称同調表現 `(ワイ|私|僕|俺|自分|あたし|わたし|うち)も` に一致する。
+    1. **`self_projection_risk`（トリガー5）**: `_has_self_projection_risk(reply_text, bot_name=bot_name)` により、汎用一人称に加えて `cfg("BOT_FIRST_PERSON", "")` および `bot_name` を動的解決（ペルソナ名ハードコード禁止）した `{一人称}も`・`{一人称}(だけ|ばかり|ばっかり)...(置いて|残さ|忘れ|除外|仲間|知ら|分から|ついていけ)` および疎外感語彙（`置いていかれ` / `置いてけぼり` / `蚊帳の外` / `仲間外れ` / `ハブられ` 等）を検知する。発火時は `run_semantic_send_gate`（`reply_core_sending.py`）が `context_lines` を `inspect_reply_semantics`（`subject_swap` で他者の疎外感・状況のすり替えも明示検査）へ引き渡し、`subject_swap` / `self_projection` / `incoherent` 違反時は `gate_helpers.py` の `_build_semantic_deliberation_note` が専用再考注記を付与して再生成する。
     2. **`non_answer_risk`（トリガー6）**: 対象ユーザー発言が質問形（`？`/`?` を含む、末尾が `のか`/`の？`/`ですか`/`ますか`/`かな`、文中の `ですか`/`ますか`、または倒置疑問 `のか`）であり、抽出関数 `extract_non_answer_tokens` が抽出したトピックトークン（カタカナ2文字以上・漢字2文字以上の名詞的トークンを優先抽出し、それらが0件の場合のみ漢字1文字＋平仮名1文字語幹形〔例: `生き`〕および停止語定数 `_HIRAGANA_STOPWORDS`〔`です`, `ます`, `なのか`, `ました`, `だった` 等〕を除く平仮名3文字以上の連続〔例: `かじゅき`〕へフォールバック）が `reply_text` に1つも含まれない（トークンが空の場合は不発動）。
     3. **`unprompted_perception_claim`（トリガー7）**: `reply_text` が知覚主張パターン（`見えて`/`見えます`/`見えない`/`見えません`/`聞こえて`/`聞こえます`/`聞こえない`/`聞こえません` 等）に一致し、かつ対象ユーザー発言に知覚語（`見`/`聞`/`音`/`目`/`耳`/`声`）が1つも含まれない。
     4. **`previous_statement_claim`（トリガー8）**: `reply_text` が引用発言動詞形（`「...」`/`『...』`＋`言った`/`言ってた`/`言いました` 等）または過去指示＋発言/送信動詞形（`さっき`/`今さっき`/`前`/`先ほど` 等＋`言った`/`貼った`/`送った`/`見せた` 等）を含む。
@@ -608,6 +608,16 @@
 ## §85 research_events.py の research_events_parts への段階分割（§179）
 - **段階分割（`front/discord/research_events_parts/`, `_ResearchEventMixin`）:** 巨大ファイル `research_events.py`（124,211バイト / 2,501行）の定義は、`research_events_parts/` パッケージ（`retry_prompts` / `decision_mixin` / `generation_mixin` / `resolution_mixin` / `sending_mixin` と共有基底 `base`）へ段階的に配置換えする。モジュールレベル関数は `research_events.py` から再エクスポートし、Mixin グループは `_ResearchEventMixin` の基底リストへ加えて合成する（メソッドが本体と基底の両方にある間は本体優先＝MRO で挙動不変）。parts 側から `research_events` を import する循環は禁止し、各 parts モジュールは必要な名前を原典モジュールから直接 import する。公開名（`_ResearchEventMixin` と `should_send_timeout_fallback` 等のモジュールレベル関数）と利用側 `events.py` は無変更に保ち、互換シム `ollama_bot/ollama_chat_/events/research.py` の star import が従来どおり解決される状態を維持する。
 
+## §87 events.py の events_parts への段階分割（§182）
+- **段階分割と各パーツの責務（`front/discord/events_parts/`, `OllamaChatEventMixin`）:** 巨大ファイル `events.py`（旧 101,420 バイト / 2,040 行 → 約 39KB、100KB 規則解消）の定義を以下の 4 パーツへ分割し、`OllamaChatEventMixin` の基底合成およびモジュールレベル再エクスポートで公開契約（全43メソッド・定数・純粋関数）を維持する。
+  - `base.py`: 共有基底 `_EventsPartsBase`（`TYPE_CHECKING` で `OllamaChatProtocol` 継承＋パーツ間参照メソッド宣言、実行時は `object`）、`report_error` フォールバック、定数（`NO_SEND_CHANNEL_TTL_SEC`, `_PASSIVE_MEMORY_CUE_PATTERNS`, `TIER_GAME_START_PATTERNS`, `TIER_GAME_START_INTENT_PATTERNS`）、純粋補助関数（`_normalize_channel_id`, `_looks_like_passive_memory_cue`, `_looks_like_tier_game_start_text`）。
+  - `reactions_and_profiles_mixin.py`（`_EventsReactionsAndProfilesMixin`）: リアクション・送信権限チェック・フィードバック記録・予算ログ・ティアゲーム起動・補助ループ/キュー・ライフサイクル/プロファイル同期（`on_ready`, `on_member_update`, `on_user_update` 等 26 メソッド）。
+  - `passive_and_emotion_mixin.py`（`_EventsPassiveAndEmotionMixin`）: 感情タイムアウト計算・受動チャンネルメンテ・受動長期記憶更新・感情更新スケジューリング/実行（9 メソッド）。
+  - `prospective_mixin.py`（`_EventsProspectiveMixin`）: Prospective Memory に基づく定期フォローアップ自発発話ループ（`_prospective_followup_loop`）。
+- **循環 import 禁止とロガー統一:** `front/discord/events_parts/*` から `front.discord.events` を import してはならない。各パーツは必要な依存を原典モジュールから直接 import し、ロガーは `ollama_bot.ollama_chat_.events` を共通使用する。
+- **`on_message` 等の本体残留ルール:** サブプロジェクト外テストおよび `front/discord/tests/` が `front.discord.events.<attr>`（および旧互換シム経由）を `mock.patch` している `on_message`, `_process_queued_message`, `_ensure_background_tasks_started`, `_passive_memory_drain_loop`, `_is_quiet_hours`, `_get_quiet_hours_delay`, `_reply_num_predict`, `_public_attr` は `events.py` 本体に残留させる。
+- **互換シム・利用側の無変更維持:** 利用側（`front/discord/cog.py`）および互換シム（`ollama_bot/ollama_chat_/ollama_chat_events.py`）は変更せず、`front.discord.events.OllamaChatEventMixin` と同一オブジェクトのまま透過的に参照できる状態を維持する。
+
 ## §88 ファクトチェック抽出失敗時の決定的フォールバック整形（§186）
 キーワード抽出（LLM）が例外で失敗し決定的フォールバック `_fallback_extract_keywords` へ落ちる場合、フォールバックへ渡す対象文には `front/discord/lifecycle/factcheck_query_fallback.py` の `shape_fallback_source_text` による整形を通す。空白のない日本語文が1トークンで来た場合に限り、最後の助詞で切って主部（head）だけを残す。整形は引く方向のみで、語の追加・言い換え・推測は一切しない。適用時は `[FACTCHECK_FALLBACK]` ログ（raw と shaped）を出す。ゲートは `FACTCHECK_FALLBACK_QUERY_SHAPING_ENABLED`（既定 True）。対象はファクトチェック（`_extract_fact_check_search_query`）と「これ何？」（`_extract_what_is_this_query`）のフォールバック分岐のみで、LLM 抽出の経路と §169 のサルベージ順序（サルベージ→フォールバック）は変更しない。
 
@@ -627,6 +637,60 @@
   - スラッシュコマンドや Context Menu 枠を増やさず、`admin.py` の既存 `!bot` テキストコマンド体系（`valid_subcommands` へ `"harness"` 追加・薄い委譲のみ）に統合する。他 Bot 宛コマンドは `_is_target_of_admin_command` で除外し、`known_targets` を引数から除去して `handle_harness_admin_command` へ渡す。
   - 対応サブアクション: `status`（既定: `active` / `canary` / 最新 `candidate` 版・コンポーネント数・直近経験件数）、`diff [version]`（省略時は最新 `candidate` → `canary` の順で現行 `active` との差分を `diff_overlays` またはキー別件数フォールバックで表示）、`approve [version] [--force]`（**管理者専用 `is_bot_admin_user`**: `candidate` を `canary` または `--force` 時 `active` へ昇格し `clear_overlay_cache()`）、`rollback`（**管理者専用**: 現行 `canary` / `active` を `rolled_back` にし `parent_version` を `active` へ復元・親なしは初期ベース復帰＋ `clear_overlay_cache()`）、`experiences`（直近 5 件の `harness_experiences` を表示）。回帰テスト: `front/discord/tests/test_harness_runtime.py`, `front/discord/tests/test_harness_admin.py`。
 
+## §91 reply_core_sending.py の reply_core_sending_parts への段階分割（§198）
+- **段階分割（`front/discord/reply/reply_core_sending_parts/`）:** 巨大ファイル `front/discord/reply/reply_core_sending.py`（分割前 100,477 B / 2,432 行）を 100KB 規則解消のため `reply_core_sending_parts/{__init__, gate_helpers, sending_mixin}.py` へ段階分割した（分割後 約 49 KB）。
+  - **`gate_helpers.py`:** `mock.patch` 非依存の送信ゲート補助関数（画像キャプション補完、予算補助、直近他参加者発言収集・文単位重複・長文エッセイ判定、再考注記生成、ログ出力、観測フック `_reply_shape_observer`、教訓キャッシュ `_INSPECTION_LESSONS_CACHE` と `clear_inspection_lessons_cache` 等）および関連定数・フォールバック文分割器を移設し、`reply_core_sending.py` から全名を再エクスポートする（`_INSPECTION_LESSONS_CACHE` および `_CFG_UNSET_SENTINEL` は本体と同一オブジェクトを共有、`_check_overlong_essay_reply` は `lib.config_utils.cfg_int` を原典参照）。
+  - **`sending_mixin.py`:** `ReplySendingMixin` の送信系 10 メソッド（`_store_bot_utterance`, `_record_reaction_activity`, `_should_use_direct_reply`, `_is_stale_reply`, `_reply_to_message`, `_resolve_send_other_names`, `_resolve_aizuchi_emoji`, `_send_reply`, `_send_provisional_reply`, `_send_followup_reply`）を `_ReplySendingPartsMixin` として分離し、`reply_core_sending.py` で `class ReplySendingMixin(_ReplySendingPartsMixin):` として合成する（`_run_semantic_send_gate` および `_is_hooks_available` / `_sending_cfg*` の薄いフック参照のみ本体に残留し、`reply_core_sending._HOOKS_AVAILABLE` や `reply_core_sending.cfg*` のモンキーパッチ互換性を維持）。
+- **`mock.patch` 境界・循環禁止・公開対象:**
+  - テストが `front.discord.reply.reply_core_sending.<attr>` を patch する 10 属性（`assess_reply_risk`, `inspect_reply_semantics`, `call_ollama_json`, `looks_like_character_deviation`, `cfg_bool`, `cfg_float`, `cfg_persona_namespace`, `_pick_character_deviation_fallback`, `turn_budget_exceeded`, `record_turn_budget_skip` 等）を参照する 11 関数（`_is_turn_budget_exceeded`, `_record_budget_skip`, `_resolve_send_gate_text_fallback`, `_gate_cfg_bool`, `_gate_cfg_float`, `_gate_cfg_int`, `_record_gate_incident`, `_record_gate_pass`, `_record_candidate_compare`, `_get_inspection_lessons_block`, `run_semantic_send_gate`）は必ず `reply_core_sending.py` 本体に残留させること。
+  - `reply_core_sending_parts/*` から `reply_core_sending` を import する循環は禁止する。`customize_for_github.py` は `"front"` が `allowed_items` 登録済みのため自動公開対象。
+
+## §92 口調マーカーの lib 集約・エピソード補助委譲・未使用ヘルパー整理（§199）
+- **口調マーカー正規化の `lib.text_utils` 集約 (`front/discord/reply/reply_core.py`):** ローカル定義していた `_resolve_persona_tone_markers` を削除し、共通実装 `lib.text_utils.resolve_persona_tone_markers`（§197）を `_resolve_persona_tone_markers` として再エクスポートする（`test_persona_tone_config_link.py` 等の import 互換性を維持。`find_persona_tone_loss` の `ImportError` フォールバックは対象外として残留）。
+- **エピソード補助3メソッドの `post_reply_handler` 委譲 (`front/discord/reply/reply_core_episode.py`):** `ReplyEpisodeMixin` の `_episode_importance_score`・`_episode_source_label`・`_summarize_bot_action_for_episode` の重複本体を削除し、`harness.agent.memory_manager.post_reply_handler` の3関数（`episode_importance_score`, `episode_source_label`, `summarize_bot_action_for_episode`）への薄い委譲に統一する（`test_reply_core_split.py` の `hasattr` 契約および3引数シグネチャ・挙動は不変）。
+- **完全未使用2関数の除去 (`front/discord/lifecycle/ollama_chat_model_call.py`, `front/discord/main.py`):** リポジトリ全体で参照のなかった `_get_user_reply_done_event`（`ollama_chat_model_call.py`）および `_command_sync_scope`（`main.py`）を削除した（`_call_chat_with_typing` はテスト参照があるため対象外として維持）。
+
+## §93 ステール判定の時系列後続カウント保証および疎外感・主語取り違え自己投影ゲート強化
+- **ステール返信判定の時系列（ID / 時刻）後続カウント保証 (`front/discord/reply/classifier.py`):**
+  - キュー投入時点で `channel_context_cache` 未登録だったメッセージや、処理中盤で `append_context_message` によりキャッシュ末尾へ遅延追記されたメッセージでも `is_stale_reply` がすり抜けないよう、`_extract_queue_item_id_and_ts` / `_is_queue_item_after_target` を追加し、`_calculate_gap` および `_calculate_human_gap` で従来のインデックス基準（`index_gap`）と時系列基準（`chronological_gap`: 正の整数 ID `item_id > target_id`、ID 比較不能時は `created_at_ts` 比較 `item_ts > target_ts`）の最大値（`max(index_gap, chronological_gap)`）を返す。
+  - `collections.deque` に対するスライス添字アクセス禁止（Ban #162）を維持し、整数インデックスおよびイテレーションのみで走査する。公開シグネチャ・戻り値型（`ollama_bot/ollama_chat_/reply_classifier.py` 経由の再エクスポート含む）は不変とする。
+- **疎外感・主語取り違え自己投影の動的ペルソナ検知と文脈照合 (`semantic_guard.py`, `reply_core_sending.py`, `reply_core_sending_parts/gate_helpers.py`):**
+  - 特定キャラクター名のハードコードを排し（原則 1.10）、`_resolve_self_projection_subjects` / `_has_self_projection_risk` で汎用一人称＋`cfg("BOT_FIRST_PERSON", "")`＋`bot_name` を動的解決し、`{一人称}も`・`{一人称}だけ〜` の孤立表現・疎外感表現（`置いていかれ` / `蚊帳の外` 等）で `self_projection_risk` を発火させる。
+  - `reply_core_sending.py` の `inspect_context_lines` 構築条件へ `has_self_projection_risk` を含めて会話履歴を `inspect_reply_semantics` へ渡し、`subject_swap` 検査プロンプトで他者の疎外感・状況のすり替えを明示判定する。`subject_swap` / `self_projection` / `incoherent` 検知時は `gate_helpers.py` の `_build_semantic_deliberation_note` が専用再考注記を返す。回帰テスト: `front/discord/tests/test_stale_reply_gap_chronological.py`, `front/discord/tests/test_semantic_guard_projection.py`。
+
+## §94 既存型エラー・旧 patch パス修復と実 LLM 疎通テスト整備（§207）
+- **`mypy` 型エラー・unused ignore 解消（挙動不変）:**
+  - `front/discord/events.py`（L281-287）で `mark_channel_activity` 呼び出し前に `channel_id(message)` の `None` ガードを追加し、`int | None` 型の引数不整合を解消。
+  - `front/discord/research_followup.py`（L42, 58, 61, 64, 70）の `except ImportError:` フォールバック関数定義へ `# type: ignore[misc]` を付与し、実行時挙動を変えずに型エラーを解消。
+  - `front/discord/tests/test_research_followup.py`・`test_persona_tone_retry_note.py` の不要な `# type: ignore[attr-defined]` を除去し、`test_hooks_discord_wiring.py` の `_reply_shape_observer` / `AsyncMock` 型不整合を整理して `mypy --config-file mypy.ini front/discord` を 0 エラー化。
+- **旧 `research_events` patch パス追随とハング解消:**
+  - §179 の `research_events_parts` 分割以前の旧 patch パスを実体モジュールへ追随（`test_error_report_integration.py` → `resolution_mixin`、`test_llm_call_reduction.py` → `decision_mixin`、`test_send_gate.py` → `sending_mixin`）。
+  - `test_prospective_followup.py` の `_prospective_followup_loop` 系 3 テストへ `patch("asyncio.sleep", new_callable=AsyncMock)` を追加し、最小間隔クランプ（60 秒）によるテスト長時間待機を解消。
+- **実 LLM 疎通テストの整備（`front/discord/tests/test_live_llm_discord.py`）:**
+  - `@pytest.mark.live_llm` と `LIVE_LLM_TEST=1` ゲートで通常モック単体テストと分離し、`front/discord/pytest.ini` へ `live_llm` マーカーを宣言、`front/discord/__init__.py` の `DiscordAdapter` 再エクスポートを PEP 562 `__getattr__` 遅延公開化して `--noconftest` 収集時の未導入 `discord` 先行 import を防止（公開 API・`__all__` 不変）。
+  - テスト冒頭で `assert "mock_libs" not in (getattr(aiohttp, "__file__", "") or "")` を検証し、Discord オブジェクトは `SimpleNamespace`/`AsyncMock`・DB 不使用のまま、実稼働 LLM に対して（1）`call_ollama` 短文返信生成と `sanitize_generated_reply` 通過、（2）`run_semantic_send_gate`（実 LLM の `inspect_reply_semantics` 呼び出し含む）の `(text, action)` 返却、（3）`test_live_llm_reply_mode_natural_switching` による直接リプライ vs 通常レスの自然な使い分けを検証する。
+
+## §95 Discord「直接リプライ vs 通常レス」の自然な使い分け刷新（`classifier.py`, `sending_mixin.py`）
+- **人間会話準拠の `decide_reply_mode` 優先順位 (`front/discord/reply/classifier.py`):**
+  1. **マスターフラグ優先:** `ALWAYS_CHANNEL_SEND`（`False`） / `ALWAYS_DIRECT_REPLY`（`True`） / `DIRECT_REPLY_RATE >= 1.0`（`True`）。
+  2. **`human_gap == 0`（対象発言のすぐ直下・間に他の人間発言なし）の通常レス優先:**
+     - 経過時間が `REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD`（既定 `300.0` 秒 = 5分）以上なら直接リプライ（`True`）。ローカル LLM の推論遅延（30〜90秒程度）のみで直下発言がリプライ強制される現象を解消する。
+     - 通常会話（`is_direct=False`）は疑問文・ツッコミ・感嘆表現を含め通常レス（`False`）を優先する。
+     - 直接トリガー（`is_direct=True`）は `DIRECT_REPLY_ON_MENTION=False` 時 `False`、マスコット怯え極短文時 `False`。さらに `DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED`（既定 `True`）かつメンション無しの Bot 返信継続（`reference` あり・`mentions` なし）かつ `DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS`（既定 `120` 文字）以下の短文雑談は通常レス（`False`）を許容する。明示メンション・長文回答・初回呼びかけは直接リプライ（`True`）を維持する。
+  3. **`human_gap >= 1`（間に他の人間発言が1件以上挟まっている）:**
+     - 経過時間が `REPLY_ELAPSED_SEC_THRESHOLD`（既定 `60.0` 秒）以上、`gap >= REPLY_GAP_THRESHOLD`（既定 `4` 件）、または `is_direct=True` なら直接リプライ（`True`）。
+     - 後続の人間発言に別ユーザーが含まれる場合（割り込み・並行会話）は宛先明確化のため直接リプライ（`True`）。
+     - 同一ユーザー連投のみが後続している場合は、トピック割り込み（`_is_topic_interrupted`）・指示代名詞始まりキーワード不足（`_starts_with_demonstrative_and_lacks_context`）・1対1対話スタンス（`_is_conversational_dialogue`）のいずれかなら `True`、それ以外は `gap <= 1` や独り言/共感語尾で通常レス（`False`）とする。
+- **非質問感嘆・驚きツッコミの誤発火抑止 (`_QUESTION_PATTERNS`):**
+  - 「〜じゃないですか」「〜ではないですか」「〜じゃないんですか」「〜くないですか」「〜なんですか！」および驚き感嘆のインターロバン（`！？` / `!?` / `？！` / `?!`）を疑問形パターンから除外し、同一ユーザー連投時等の不要なリプライ強制を抑止する。
+- **Bot 発言・`System:` 内心メモの非カウントと `bot_user_id` 伝搬（Ban #162 遵守）:**
+  - `_is_system_turn`・`_is_human_turn`・`_collect_human_items_after_target` により、`role="assistant"` / `bot_user_id` 一致の Bot 発言および `role="system"` / `System:` / `(内心のメモ` 等の内部メモ行を `human_gap` および `_is_topic_interrupted` の対象から除外する（`collections.deque` スライス禁止維持）。
+  - `_is_topic_interrupted` は `context_queue[-1]` 固定ではなく後続人間メッセージ末尾 `after_humans[-1]` を参照し、双方キーワードが空のときはキーワード判定で誤爆せず `thread_tracker` または別ユーザー割り込み判定へ委ねる。
+  - `decide_reply_mode` にオプショナル引数 `bot_user_id: int | None = None` を追加（既存呼び出し 100% 互換）し、`front/discord/reply/reply_core_sending_parts/sending_mixin.py` の `_should_use_direct_reply` から `self.bot.user.id` を伝搬する。
+- **観測性 (`[REPLY_MODE]` INFO ログ) とテスト:**
+  - `decide_reply_mode` のすべての判定分岐で `[REPLY_MODE] direct=... reason=... gap=... elapsed=... is_direct=...` を `INFO` レベルで出力する。
+  - 回帰テスト: `front/discord/tests/test_reply_mode_natural_switching.py`、実 LLM テスト: `front/discord/tests/test_live_llm_discord.py::test_live_llm_reply_mode_natural_switching`。
+
 ---
 
 ## 🛠️ 検証手順
@@ -640,4 +704,11 @@ PYTHONPATH=mock_libs:. mypy --config-file mypy.ini front/discord
 - 新規コードは、同ディレクトリの兄弟モジュール（新規ファイル）、または既存の分割パッケージ（例: front/hutaba/client/img2channet_parts/）へ新設し、巨大ファイル側の変更は import と呼び出し箇所の最小限に留めること。
 - 既存コードの小規模な修正（バグ修正・文言やパラメータの変更など）はこの限りではない。
 - ファイルを新規作成した場合は、customize_for_github.py による公開エクスポートの対象に含まれているかを必ず確認すること（対象外だと公開側から静かに消える）。
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、返信生成・送信ゲート・調査/ファクトチェック・分類器・ゲーム・フィードバック等 LLM 応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_CLASSIFIER_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイントのみとし、**Discord・ふたば（`*.2chan.net`）・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**（Discord オブジェクトはモック、DB 検証時は一時 SQLite または `:memory:` を使用）。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。
 

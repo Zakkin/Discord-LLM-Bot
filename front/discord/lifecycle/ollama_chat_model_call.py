@@ -198,15 +198,6 @@ class OllamaChatModelCallMixin(_OllamaChatModelCallBase):
             else:
                 evt.set()
 
-        def _get_user_reply_done_event(self) -> asyncio.Event:
-            evt = getattr(self, "_user_reply_done_event", None)
-            if evt is None:
-                evt = asyncio.Event()
-                if not self._is_user_reply_busy():
-                    evt.set()
-                setattr(self, "_user_reply_done_event", evt)
-            return evt
-
         async def _yield_to_user_replies(self, timeout_sec: float = 30.0) -> None:
             """バックグラウンドLLMタスクがユーザー返信と競合しないよう、返信生成中（_active_user_reply_count > 0）は待機して譲歩する。
 

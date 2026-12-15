@@ -80,6 +80,23 @@ except Exception as e:
 
 ---
 
+## 📝 テキストユーティリティ (`text_utils.py`)
+
+標準ライブラリのみに依存する葉モジュールとして、テキスト整形・抽出・正規化ユーティリティを提供します。
+
+### 主なインターフェース
+
+```python
+def resolve_persona_tone_markers(raw_val: Any) -> tuple[str, ...] | None:
+    """cfg から取得した PERSONA_TONE_MARKERS を正規化する。
+
+    str の場合はカンマ分割、list/tuple/set の場合は文字列要素を抽出して
+    前後空白を除去したタプルを返す。空・空白のみ・未対応型・None の場合は None を返す。
+    """
+```
+
+---
+
 ## 🧪 テストの実行
 
 ```bash
@@ -88,4 +105,7 @@ pytest
 
 # error_report 単体テスト
 pytest tests/test_error_report.py
+
+# text_utils 単体テスト
+pytest tests/test_text_utils.py
 ```

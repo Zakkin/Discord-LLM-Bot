@@ -1,0 +1,77 @@
+"""AIエージェント・ハーネス オーケストレーター 自発発話補助パーツ (orchestrator/proactive_parts)
+
+proactive.py から切り出した patch 非依存ヘルパー群・Mixin パーツを提供する。
+循環参照防止のため、本パッケージから親の proactive モジュールを import しないこと。
+"""
+from __future__ import annotations
+
+from .helpers import (
+    PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS,
+    PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS,
+    PROACTIVE_CANDIDATE_COMPARE_KIND,
+    PROACTIVE_CANDIDATE_COMPARE_SCOPE,
+    PROACTIVE_CANDIDATE_COMPARE_SOURCE_REF,
+    PROACTIVE_CANDIDATE_COMPARE_SUMMARY_MAX_CHARS,
+    PROACTIVE_EPISODE_ALL_LABELS,
+    PROACTIVE_EPISODE_DEFAULT_LABEL,
+    PROACTIVE_EPISODE_FETCH_LIMIT,
+    PROACTIVE_EPISODE_SOURCE_LABEL_MAP,
+    PROACTIVE_EPISODE_SUMMARY_MARKER,
+    PROACTIVE_EPISODE_SUMMARY_SUFFIX_NO_TOPIC,
+    PROACTIVE_EPISODE_SUMMARY_SUFFIX_WITH_TOPIC,
+    PROACTIVE_EPISODE_TAGS,
+    PROACTIVE_EPISODE_WHAT_PREFIXES,
+    _build_candidate_compare_detail,
+    _episode_field,
+    _extract_compound_words,
+    _extract_episode_tag_set,
+    _extract_semantic_tokens,
+    _max_similarity_against_recent,
+    _safe_await,
+    calculate_utterance_similarity,
+    get_other_channel_message_counts,
+    is_normal_reply_active,
+    is_proactive_episode,
+    mark_normal_reply_active,
+    mark_normal_reply_inactive,
+    record_other_channel_message,
+    reset_other_channel_message_count,
+    select_best_proactive_candidate,
+)
+
+from .prompts_mixin import _ProactivePartsMixin
+
+__all__ = [
+    "PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS",
+    "PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS",
+    "PROACTIVE_CANDIDATE_COMPARE_KIND",
+    "PROACTIVE_CANDIDATE_COMPARE_SCOPE",
+    "PROACTIVE_CANDIDATE_COMPARE_SOURCE_REF",
+    "PROACTIVE_CANDIDATE_COMPARE_SUMMARY_MAX_CHARS",
+    "PROACTIVE_EPISODE_ALL_LABELS",
+    "PROACTIVE_EPISODE_DEFAULT_LABEL",
+    "PROACTIVE_EPISODE_FETCH_LIMIT",
+    "PROACTIVE_EPISODE_SOURCE_LABEL_MAP",
+    "PROACTIVE_EPISODE_SUMMARY_MARKER",
+    "PROACTIVE_EPISODE_SUMMARY_SUFFIX_NO_TOPIC",
+    "PROACTIVE_EPISODE_SUMMARY_SUFFIX_WITH_TOPIC",
+    "PROACTIVE_EPISODE_TAGS",
+    "PROACTIVE_EPISODE_WHAT_PREFIXES",
+    "_ProactivePartsMixin",
+    "_build_candidate_compare_detail",
+    "_episode_field",
+    "_extract_compound_words",
+    "_extract_episode_tag_set",
+    "_extract_semantic_tokens",
+    "_max_similarity_against_recent",
+    "_safe_await",
+    "calculate_utterance_similarity",
+    "get_other_channel_message_counts",
+    "is_normal_reply_active",
+    "is_proactive_episode",
+    "mark_normal_reply_active",
+    "mark_normal_reply_inactive",
+    "record_other_channel_message",
+    "reset_other_channel_message_count",
+    "select_best_proactive_candidate",
+]

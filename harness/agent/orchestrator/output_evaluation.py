@@ -33,6 +33,11 @@ from lib.config_utils import (
     cfg_int,
     cfg_persona_namespace,
 )
+from lib.date_utils import parse_iso_timestamp as _parse_created_at
+from harness.agent.orchestrator._activity_helpers import (
+    resolve_middle_model,
+    search_bot_activities_safe as _search,
+)
 from ollama_bot.common.ollama_helpers import call_ollama_json
 
 log = logging.getLogger("harness.agent.orchestrator.output_evaluation")
@@ -113,10 +118,7 @@ def resolve_output_eval_model() -> str:
 
     廃止済みモデル名を既定値にしない（§140）。解決できなければ空文字を返す。
     """
-    try:
-        return str(cfg("OLLAMA_MIDDLE_MODEL", "") or "").strip()
-    except Exception:
-        return ""
+    return resolve_middle_model(cfg)
 
 
 def _is_conversation_active() -> bool:
@@ -139,33 +141,6 @@ def target_ref_of(row: dict[str, Any]) -> str:
     if source_ref:
         return source_ref[:200]
     return str(row.get("id") or "").strip()
-
-
-def _parse_created_at(value: Any) -> float:
-    raw = str(value or "").strip()
-    if not raw:
-        return 0.0
-    if raw.endswith(("Z", "z")):
-        raw = f"{raw[:-1]}+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-    except ValueError:
-        return 0.0
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
-
-
-async def _search(memory_store: Any, **kwargs: Any) -> list[dict[str, Any]]:
-    search_fn = getattr(memory_store, "search_bot_activities", None)
-    if not callable(search_fn):
-        return []
-    rows = search_fn(**kwargs)
-    if inspect.isawaitable(rows):
-        rows = await rows
-    if not isinstance(rows, (list, tuple)):
-        return []
-    return [dict(r) for r in rows if isinstance(r, dict)]
 
 
 async def select_unevaluated_targets(

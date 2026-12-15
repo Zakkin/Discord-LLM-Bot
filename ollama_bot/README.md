@@ -20,6 +20,17 @@
 | `IMG2CHAN_PROMOTION_INVITE_URL` | 各ペルソナ設定準拠 | Discord招待リンクURL |
 | `IMG2CHAN_PROMOTION_MESSAGE` | 各ペルソナ設定準拠 | 投稿末尾に付加される案内文面 |
 
+### Discord／ふたば返信・引用使い分け設定
+Discord の直接リプライ（`message.reply`）と通常レス（`channel.send`）、およびふたば（`*.2chan.net`）投稿時の引用あり／なしを会話状況に応じて自然に使い分けるための環境設定です。
+
+| 環境変数名 | 型 | デフォルト値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD` | `float` | `300.0` | 直前発言のすぐ真下（`human_gap == 0`）で直接返信へ切り替える経過時間閾値（秒、既定: 300秒 = 5分）。ローカル LLM の推論遅延のみで直下発言がリプライ強制されるのを防止します。 |
+| `DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED` | `bool` | `true` | メンション無しの Bot 返信継続（`reference` あり・`mentions` なし）かつ直下（`human_gap == 0`）の短文雑談で通常レスを許容するフラグ。 |
+| `DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS` | `int` | `120` | 上記の直下通常レスを許容する最大文字数（文字）。この文字数を超える長文回答は直接返信を維持します。 |
+| `HUTABA_QUOTE_MODE` | `str` | `adaptive` | ふたば投稿の引用使い分けモード（`"adaptive"`: 場面に応じて引用あり／なしを使い分け、`"always_quote"`: 旧強制引用）。 |
+| `HUTABA_QUOTE_MIN_GAP` | `int` | `2` | ふたば `adaptive` モードで直近末尾からの距離がこの件数未満（例: 最新レス直下）なら通常レス優先とする基準件数。 |
+
 ### 自発発話・モデル設定
 | 環境変数名 | デフォルト値 | 説明 |
 | :--- | :--- | :--- |

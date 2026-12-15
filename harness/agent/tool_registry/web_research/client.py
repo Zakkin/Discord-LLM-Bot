@@ -216,19 +216,6 @@ def _browser_result_preview(text: Any, *, fallback_chars: int = 220) -> str:
     return truncate_text(_compact_whitespace(str(text or "")), limit)
 
 
-def _browser_tool_rejection_reason(name: str) -> str:
-    normalized = str(name or "").strip()
-    lowered = normalized.lower()
-    if not normalized:
-        return "tool name was empty"
-    for keyword in _browser_blocked_tool_keywords():
-        if keyword and keyword in lowered:
-            return f"tool contains blocked keyword '{keyword}'"
-    if normalized not in _browser_allowed_tool_names():
-        return "tool is not in the allowlist"
-    return ""
-
-
 def _mcp_tool_map(tools: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {
         str(tool.get("name") or "").strip(): tool

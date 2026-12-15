@@ -9,81 +9,127 @@ web_research/helpers.py
 - リサーチ要否判定ロジック（detect_reply_research_rules / detect_deepdive_followup）
 - 調査クエリ・用語候補の抽出
 
-AIエージェントが新しい判定ルールを追加する場合はこのファイルを修正してください。
+純粋補助関数群は web_research/helpers_parts/（url_and_domain, excerpt, query_and_terms）へ
+段階分割されており、本モジュールから全公開名・私的補助名を再エクスポートして後方互換性を維持します（§201）。
 """
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
-import importlib.util
-import ipaddress
 import logging
-import math
 import re
-import socket
 import time
-from collections import OrderedDict
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, overload
+from typing import Any
 from urllib.parse import urlparse
 
-from lib.text_utils import extract_urls
+from front.hutaba.tools import (
+    _MissingImgHelpers,
+    _load_chrome_mcp_img_helpers,
+)
+from front.x.loader import (
+    _MissingXComHelpers,
+    _load_chrome_mcp_xcom_helpers,
+)
 from harness.agent.tool_registry.mcp.fact_check import (
     looks_like_url_only_text,
     should_build_link_summaries,
 )
-from ollama_bot.common.ollama_helpers import truncate_text
 from lib.text_utils import compact_whitespace as _compact_whitespace
+from lib.text_utils import extract_urls
+from ollama_bot.common.config_helpers import cfg_bool
 
 from .config import (
     _ASCII_TERM_RE,
-    _BROWSER_BOILERPLATE_PATTERNS,
     _COMMON_KATAKANA_STOPWORDS,
     _CONTEXT_URL_ACTION_KEYWORDS,
     _CONTEXT_URL_STRONG_ACTION_KEYWORDS,
     _CONTEXT_URL_TARGET_KEYWORDS,
     _CONVERSATIONAL_FOLLOWUP_MARKERS,
-    _DEFAULT_ALLOWED_URL_SCHEMES,
-    _DEFAULT_X_TIMELINE_HARD_LIMIT,
     _DEEPDIVE_CACHE_TTL_SEC,
     _EXPLANATION_KEYWORDS,
-    _FACT_CHECK_HEARSAY_RE,
-    _FACT_CHECK_KEYWORDS,
-    _FACT_CHECK_QUESTION_RE,
-    _FALLBACK_XCOM_DYNAMIC_BROWSER_HOSTS,
-    _FALLBACK_XCOM_LOGIN_WALL_MAX_CONTENT_LEN,
-    _FALLBACK_XCOM_LOGIN_WALL_PHRASES,
-    _FALLBACK_XCOM_STRONG_LOGIN_WALL_PHRASES,
     _GENERIC_TERM_STOPWORDS,
-    _IMAGE_SEARCH_TRIGGER_KEYWORDS,
-    _IMG_DEEPDIVE_FOLLOWUP_KEYWORDS,
     _KANJI_TERM_RE,
     _KATAKANA_TERM_RE,
     _NEWS_KEYWORDS,
-    _NOISE_DOMAINS,
-    _NOISE_DOMAIN_KEYWORD_PATTERNS,
     _NUMBER_UNIT_TERM_RE,
-    _ORDINAL_TO_INDEX,
     _PREFERENCE_OR_OPINION_MARKERS,
     _PRODUCT_SPEC_KEYWORDS,
-    _QUERY_TERM_RE,
     _RECENCY_KEYWORDS,
     _RESEARCH_REQUEST_KEYWORDS,
-    _SIMULATION_IMPACT_KEYWORDS,
-    _SIMULATION_IMPACT_QUESTION_RE,
     _SOURCE_REQUEST_KEYWORDS,
-    _TRUSTED_FACT_DOMAINS,
-    _X_DEEPDIVE_FOLLOWUP_KEYWORDS,
     _YEAR_OR_DATE_RE,
     ResearchDispatchMode,
-    _known_term_cache_max_size,
-    _known_term_cache_ttl_sec,
-    _safe_browser_page_limit,
     _web_research_recency_prefer_x_search,
 )
-from ollama_bot.common.config_helpers import cfg_bool
+from .helpers_parts.excerpt import (
+    _calculate_simple_idf,
+    _looks_like_boilerplate,
+    _normalize_candidate_term,
+    _query_term_weight,
+    _query_terms,
+    _select_relevant_excerpt,
+    _split_into_sentences,
+)
+from .helpers_parts.query_and_terms import (
+    _CONTEXT_LINE_SPEAKER_PREFIX_RE,
+    _CONTEXT_REPLY_BRACKET_RE,
+    _DAILY_ACTION_VERB_RE,
+    _DEMONSTRATIVE_TERMS_HIRAGANA,
+    _DISCORD_CDN_RE,
+    _IMAGE_URL_EXT_RE,
+    _KATAKANA_TO_HIRAGANA,
+    _MATH_CALCULATION_PATTERN,
+    _MATH_EXPLANATION_PATTERN,
+    _PUZZLE_ARROW_PATTERN,
+    _PUZZLE_BLANK_PATTERN,
+    _PUZZLE_HINT_PATTERN,
+    _QUESTION_PATTERNS,
+    _SCIENTIFIC_NOTATION_PATTERN,
+    _SENRYU_YOMITE_LINE_RE,
+    _build_context_enriched_query,
+    _build_rule_reasons,
+    _choose_query,
+    _clear_known_term_cache,
+    _collect_rule_trigger_flags as _collect_rule_trigger_flags_impl,
+    _extract_ordinal_index,
+    _filter_context_named_terms,
+    _filter_meaningful_unknown_candidates,
+    _is_demonstrative_term,
+    _is_explicit_fresh_research_request,
+    _is_greeting_or_pure_chitchat,
+    _is_known_term_cached,
+    _known_term_cache,
+    _known_term_cache_key,
+    _looks_like_context_term_reference,
+    _prune_known_term_cache,
+    _strip_context_speaker_and_meta_labels,
+    detect_deepdive_followup as _detect_deepdive_followup_impl,
+    get_matched_fact_check_pattern,
+    has_image_context,
+    looks_like_daily_action_or_monologue,
+    looks_like_fact_check_or_verification,
+    looks_like_image_search_request,
+    looks_like_puzzle_or_riddle,
+    looks_like_scientific_notation_or_math,
+    looks_like_simulation_or_impact_verification,
+    looks_like_user_teaching_or_definition,
+)
+from .helpers_parts.url_and_domain import (
+    _HTML_COMMENT_RE,
+    _NOISE_BLOCK_TAGS_RE,
+    _SCRIPT_STYLE_RE,
+    _cleanup_browser_text,
+    _contains_any_keyword,
+    _is_login_wall_or_error_page_fallback,
+    _is_noise_domain,
+    _is_safe_public_browser_url,
+    _is_safe_public_ip_address,
+    _is_trusted_fact_domain,
+    _resolve_browser_host_addresses,
+    _strip_urls,
+    _utc_now_iso,
+    is_noise_domain,
+    is_trusted_fact_domain,
+)
 from .topic_investigation import (
     detect_consultation_or_problem_solving_inquiry,
     detect_topic_opinion_inquiry,
@@ -113,6 +159,7 @@ def get_generic_term_stopwords() -> set[str]:
         pass
     return stopwords
 
+
 # 実行時に動的にインポートされるヘルパーモジュール
 _xcom: Any = None
 _img_helper: Any = None
@@ -131,169 +178,16 @@ def _ensure_helpers() -> None:
     if _img_helper is None:
         _img_helper = _load_chrome_mcp_img_helpers()
 
-# ---------------------------------------------------------------------------
-# Module-level state for term cache
-# ---------------------------------------------------------------------------
-
-_known_term_cache: OrderedDict[str, float] = OrderedDict()
 
 # ---------------------------------------------------------------------------
-# Date/time
+# URL safety (DNS resolution — stays here for mock.patch boundary)
 # ---------------------------------------------------------------------------
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-# ---------------------------------------------------------------------------
-# Text utilities
-# ---------------------------------------------------------------------------
-
-
-def _strip_urls(text: str) -> str:
-    return re.sub(r"https?://\S+", " ", str(text or ""))
-
-
-def _contains_any_keyword(text: str, keywords: tuple[str, ...]) -> bool:
-
-    lowered = str(text or "").lower()
-    return any(keyword.lower() in lowered for keyword in keywords)
-
-
-_NOISE_BLOCK_TAGS_RE = re.compile(
-    r"<(nav|footer|header|aside|noscript|svg|form|menu|dialog|template)\b[^>]*>.*?</\1>",
-    flags=re.IGNORECASE | re.DOTALL,
-)
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
-_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", flags=re.IGNORECASE | re.DOTALL)
-
-
-def _cleanup_browser_text(text: str) -> str:
-    value = str(text or "")
-    value = _HTML_COMMENT_RE.sub(" ", value)
-    value = _SCRIPT_STYLE_RE.sub(" ", value)
-    for _ in range(2):
-        new_val = _NOISE_BLOCK_TAGS_RE.sub(" ", value)
-        if new_val == value:
-            break
-        value = new_val
-    value = re.sub(r"<[^>]+>", " ", value)
-    return _compact_whitespace(value)
-
-
-# ---------------------------------------------------------------------------
-# URL safety
-# ---------------------------------------------------------------------------
-
-
-def _is_safe_public_browser_url(url: str) -> bool:
-    try:
-        from urllib.parse import urlparse
-        parsed = urlparse(str(url or "").strip())
-    except Exception:
-        return False
-
-    if parsed.scheme.lower() not in _DEFAULT_ALLOWED_URL_SCHEMES:
-        return False
-
-    hostname = str(parsed.hostname or "").strip().lower()
-    if not hostname or hostname == "localhost" or hostname.endswith(".local"):
-        return False
-
-    with contextlib.suppress(ValueError):
-        address = ipaddress.ip_address(hostname)
-        if (
-            address.is_private
-            or address.is_loopback
-            or address.is_link_local
-            or address.is_multicast
-            or address.is_reserved
-            or address.is_unspecified
-        ):
-            return False
-
-    return True
-
-
-def _is_safe_public_ip_address(value: str) -> bool:
-    try:
-        address = ipaddress.ip_address(str(value or "").strip())
-    except ValueError:
-        return False
-    return not (
-        address.is_private
-        or address.is_loopback
-        or address.is_link_local
-        or address.is_multicast
-        or address.is_reserved
-        or address.is_unspecified
-    )
-
-
-async def _resolve_browser_host_addresses(
-    hostname: str,
-    port: int | None = None,
-) -> list[str]:
-    normalized = str(hostname or "").strip()
-    if not normalized:
-        return []
-    loop = asyncio.get_running_loop()
-    resolved_port = port if port is not None else 80
-    try:
-        results = await loop.getaddrinfo(
-            normalized,
-            resolved_port,
-            family=socket.AF_UNSPEC,
-            type=socket.SOCK_STREAM,
-        )
-    except socket.gaierror as gai_err:
-        log.debug(
-            "getaddrinfo AF_UNSPEC failed for host=%s port=%s, retrying with AF_INET: %r",
-            normalized,
-            resolved_port,
-            gai_err,
-        )
-        try:
-            results = await loop.getaddrinfo(
-                normalized,
-                resolved_port,
-                family=socket.AF_INET,
-                type=socket.SOCK_STREAM,
-            )
-        except Exception as retry_err:
-            log.warning(
-                "getaddrinfo AF_INET retry also failed for host=%s port=%s: %r",
-                normalized,
-                resolved_port,
-                retry_err,
-            )
-            raise retry_err from gai_err
-    except Exception as e:
-        log.warning(
-            "getaddrinfo unexpected failure for host=%s port=%s: %r",
-            normalized,
-            resolved_port,
-            e,
-        )
-        raise
-
-    addresses: list[str] = []
-    for item in results:
-        sockaddr = item[4] if len(item) >= 5 else None
-        if not isinstance(sockaddr, tuple) or not sockaddr:
-            continue
-        address = str(sockaddr[0] or "").strip()
-        if address and address not in addresses:
-            addresses.append(address)
-    return addresses
 
 
 async def _is_safe_public_browser_url_resolved(url: str) -> bool:
     if not _is_safe_public_browser_url(url):
         return False
 
-    from urllib.parse import urlparse
     parsed = urlparse(str(url or "").strip())
     hostname = str(parsed.hostname or "").strip().lower()
     if not hostname:
@@ -334,130 +228,8 @@ async def _is_safe_public_browser_url_resolved(url: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Domain reliability & Noise filtering
+# Query refinement helpers (stay here for mock.patch boundary)
 # ---------------------------------------------------------------------------
-
-
-def is_noise_domain(url: str) -> bool:
-    """一般掲示板・知恵袋・成人向け漫画/アップローダー等のノイズドメインか判定する。"""
-    if not url:
-        return False
-    try:
-        parsed = urlparse(str(url or "").strip())
-        hostname = (parsed.hostname or "").lower()
-    except Exception:
-        hostname = str(url or "").lower()
-    if not hostname:
-        return False
-    for noise in _NOISE_DOMAINS:
-        if hostname == noise or hostname.endswith("." + noise):
-            return True
-    for kw in _NOISE_DOMAIN_KEYWORD_PATTERNS:
-        if kw in hostname:
-            return True
-    return False
-
-
-def is_trusted_fact_domain(url: str) -> bool:
-    """信頼できる百科事典・辞書・公的機関・大手ニュースサイトのドメインか判定する。"""
-    if not url:
-        return False
-    try:
-        parsed = urlparse(str(url or "").strip())
-        hostname = (parsed.hostname or "").lower()
-    except Exception:
-        hostname = str(url or "").lower()
-    if not hostname:
-        return False
-    if hostname.endswith(".go.jp") or hostname.endswith(".ac.jp") or hostname.endswith(".ed.jp"):
-        return True
-    for trusted in _TRUSTED_FACT_DOMAINS:
-        if hostname == trusted or hostname.endswith("." + trusted):
-            return True
-    return False
-
-
-_is_noise_domain = is_noise_domain
-_is_trusted_fact_domain = is_trusted_fact_domain
-
-
-# ---------------------------------------------------------------------------
-# Fact-check & Query refinement helpers
-# ---------------------------------------------------------------------------
-
-
-def looks_like_simulation_or_impact_verification(text: str, context: str = "") -> bool:
-    """〜したらどうなる、人体への影響、致死量などのシミュレーション・客観的検証疑問文であるかを判定する。"""
-    combined = f"{text}\n{context}".strip()
-    if not combined:
-        return False
-    if any(kw in combined for kw in _SIMULATION_IMPACT_KEYWORDS):
-        return True
-    if bool(_SIMULATION_IMPACT_QUESTION_RE.search(combined)):
-        return True
-    return False
-
-
-def get_matched_fact_check_pattern(text: str, context: str = "") -> str:
-    """発言や文脈がファクトチェック・真偽検証等に合致した際の一致パターン文字列を返却する。"""
-    combined = f"{text}\n{context}".strip()
-    if not combined:
-        return ""
-    for kw in _FACT_CHECK_KEYWORDS:
-        if kw in combined:
-            return f"keyword:{kw}"
-    m_fc = _FACT_CHECK_QUESTION_RE.search(combined)
-    if m_fc:
-        return f"question_re:{m_fc.group(0)}"
-    m_hs = _FACT_CHECK_HEARSAY_RE.search(combined)
-    if m_hs:
-        return f"hearsay_re:{m_hs.group(0)}"
-    if looks_like_simulation_or_impact_verification(text, context):
-        return "simulation_impact"
-    return ""
-
-
-def looks_like_fact_check_or_verification(text: str, context: str = "") -> bool:
-    """発言や文脈がファクトチェック・真偽検証・公式設定確認・伝聞確認・シミュレーション影響検証の依頼であるかを判定する。"""
-    return bool(get_matched_fact_check_pattern(text, context))
-
-
-_IMAGE_URL_EXT_RE = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp)(?:\?.*)?$", re.IGNORECASE)
-_DISCORD_CDN_RE = re.compile(
-    r"https?://(?:cdn|media)\.discordapp\.(?:com|net)/attachments/[^\s<>\"']+",
-    re.IGNORECASE,
-)
-
-
-def looks_like_image_search_request(user_text: str) -> bool:
-    """発言が添付画像や画像に関する人物・キャラクター・元ネタ・出典の特定要求であるかを判定する。"""
-    if not user_text:
-        return False
-    if any(kw in user_text for kw in _IMAGE_SEARCH_TRIGGER_KEYWORDS):
-        return True
-    clean = re.sub(r"[\s\?？!！、。・「」『』]+", "", user_text)
-    if any(kw in clean for kw in _IMAGE_SEARCH_TRIGGER_KEYWORDS):
-        return True
-    if re.search(r"(?:これ|このキャラ|この人|この娘|何のキャラ|何の画像)[はが]?(?:誰|だれ|何|なに)", clean):
-        return True
-    if re.search(r"(?:誰|だれ)[なん]?だ[よ]?(?:これ|この)", clean):
-        return True
-    return False
-
-
-def has_image_context(user_text: str, context: str = "") -> bool:
-    """発言や文脈内に添付画像、画像解析内容、画像URLが存在するかを判定する。"""
-    combined = f"{user_text}\n{context}".strip()
-    if not combined:
-        return False
-    if any(marker in combined for marker in ("添付画像", "画像解析内容", "[画像]", "画像URL", "画像ファイル", "attachment")):
-        return True
-    if _DISCORD_CDN_RE.search(combined):
-        return True
-    for u in extract_urls(combined):
-        if _IMAGE_URL_EXT_RE.search(u):
-            return True
-    return False
 
 
 def extract_core_noun_for_query_refinement(query: str, text: str = "") -> str:
@@ -499,293 +271,8 @@ def generate_refined_queries(query: str, user_text: str = "", context: str = "")
 
 
 # ---------------------------------------------------------------------------
-# Login wall detection
+# Known-term recording & Specialized term detection (stay here for stopwords patch)
 # ---------------------------------------------------------------------------
-
-
-def _is_login_wall_or_error_page_fallback(content_text: str) -> bool:
-    stripped = str(content_text or "").strip()
-    if not stripped:
-        return True
-    lowered = stripped.lower()
-    if any(phrase in lowered for phrase in _FALLBACK_XCOM_STRONG_LOGIN_WALL_PHRASES):
-        return True
-    if len(stripped) <= _FALLBACK_XCOM_LOGIN_WALL_MAX_CONTENT_LEN:
-        return any(phrase in lowered for phrase in _FALLBACK_XCOM_LOGIN_WALL_PHRASES)
-    return False
-
-
-# ---------------------------------------------------------------------------
-# Text analysis utilities
-# ---------------------------------------------------------------------------
-
-
-def _query_terms(query: str | list[str]) -> list[str]:
-    if isinstance(query, (list, tuple, set)):
-        raw_queries = list(query)
-    else:
-        raw_queries = [str(query or "")]
-
-    terms: list[str] = []
-    for q in raw_queries:
-        for match in _QUERY_TERM_RE.findall(str(q or "")):
-            candidate = _normalize_candidate_term(match)
-            if len(candidate) <= 1:
-                continue
-            lowered = candidate.lower()
-            if lowered in {term.lower() for term in terms}:
-                continue
-            terms.append(candidate)
-            if len(terms) >= 12:
-                break
-        if len(terms) >= 12:
-            break
-    return terms[:12] if len(raw_queries) > 1 else terms[:8]
-
-
-def _split_text_chunks(text: str) -> list[str]:
-    normalized = str(text or "").replace("。", "。\n").replace("！", "！\n").replace("？", "？\n")
-    chunks = [_compact_whitespace(chunk) for chunk in normalized.splitlines()]
-    return [chunk for chunk in chunks if len(chunk) >= 20]
-
-
-def _split_into_sentences(text: str) -> list[str]:
-    """テキストを句点（。！？\n）で意味のある文に分割する。"""
-    normalized = str(text or "").replace("。", "。\n").replace("！", "！\n").replace("？", "？\n")
-    sentences: list[str] = []
-    for line in normalized.splitlines():
-        s = _compact_whitespace(line)
-        if len(s) >= 8:
-            sentences.append(s)
-    return sentences
-
-
-def _query_term_weight(term: str) -> int:
-    """クエリ単語の種類に応じた重要度スコア（カタカナ固有名詞/型番: 6, 漢字熟語: 4, その他: 1）を返す。"""
-    t = term.strip()
-    if not t:
-        return 0
-    # カタカナ固有名詞（3文字以上）
-    if _KATAKANA_TERM_RE.fullmatch(t) and len(t) >= 3:
-        return 6
-    # 英数字型番の一致（英字+数字の組み合わせ、または3文字以上の英数）
-    if _ASCII_TERM_RE.fullmatch(t) or (any(c.isalnum() for c in t) and (any(c.isdigit() for c in t) or len(t) >= 3)):
-        return 6
-    # 漢字熟語（2文字以上）
-    if _KANJI_TERM_RE.fullmatch(t) and len(t) >= 2:
-        return 4
-    # ひらがな・一般語
-    return 1
-
-
-@overload
-def _calculate_simple_idf(sentences: list[str], terms: str) -> float: ...
-
-
-@overload
-def _calculate_simple_idf(sentences: list[str], terms: list[str]) -> dict[str, float]: ...
-
-
-def _calculate_simple_idf(
-    sentences: list[str],
-    terms: list[str] | str,
-) -> dict[str, float] | float:
-    """各クエリ単語の簡易IDF（逆文書頻度）重みを計算する。
-
-    ページ内で頻出する一般語・サイト内共通語のスコア歪みを抑制し、
-    特定の文にのみ出現する識別性の高いキーワードを重視する。
-    """
-    if isinstance(terms, str):
-        t_low = terms.lower().strip()
-        n = len(sentences)
-        if n == 0 or not t_low:
-            return 1.0
-        df = sum(1 for s in sentences if t_low in s.lower())
-        return max(math.log((n + 1.0) / (df + 1.0)) + 0.5, 0.2)
-
-    n = len(sentences)
-    if n == 0:
-        return {t: 1.0 for t in terms}
-
-    lowered_sentences = [s.lower() for s in sentences]
-    idf_map: dict[str, float] = {}
-    for term in terms:
-        t_low = term.lower().strip()
-        if not t_low:
-            idf_map[term] = 1.0
-            continue
-        df = sum(1 for s in lowered_sentences if t_low in s)
-        idf_map[term] = max(math.log((n + 1.0) / (df + 1.0)) + 0.5, 0.2)
-
-    return idf_map
-
-
-def _looks_like_boilerplate(chunk: str) -> bool:
-    lowered = str(chunk or "").lower()
-    if any(pattern in lowered for pattern in _BROWSER_BOILERPLATE_PATTERNS):
-        return True
-    if lowered.count("|") >= 4:
-        return True
-    return False
-
-
-def _select_relevant_excerpt(text: str, query: str | list[str], *, max_chars: int = 1600) -> str:
-    """スライディングウィンドウパッセージ抽出（前後文脈の包摂と複合スコアリング）。
-    
-    文単体ではなく中心文の前後に1文を含めた3文ウィンドウを評価し、
-    指示語（これ、その等）を含む文脈の欠落を防止する。
-    簡易IDF重み付け（_calculate_simple_idf）により一般語によるスコア歪みを抑制し、
-    最終的なパッセージはインデックス順に結合して抽出する。
-    """
-    sentences = [s for s in _split_into_sentences(text) if not _looks_like_boilerplate(s)]
-    if not sentences:
-        return truncate_text(_compact_whitespace(text), max_chars)
-
-    query_terms = _query_terms(query)
-    if not query_terms:
-        packed: list[str] = []
-        cur_len = 0
-        for s in sentences:
-            if cur_len + len(s) + 1 > max_chars:
-                break
-            packed.append(s)
-            cur_len += len(s) + 1
-        return " ".join(packed) if packed else truncate_text(sentences[0], max_chars)
-
-    idf_weights = _calculate_simple_idf(sentences, query_terms)
-    assert isinstance(idf_weights, dict)
-
-    n = len(sentences)
-    scored_windows: list[tuple[float, int, list[int]]] = []
-    for i in range(n):
-        start_idx = max(0, i - 1)
-        end_idx = min(n, i + 2)
-        window_indices = list(range(start_idx, end_idx))
-        window_text = " ".join(sentences[k] for k in window_indices)
-        lowered_window = window_text.lower()
-
-        score = 0.0
-        matched_terms: set[str] = set()
-        for term in query_terms:
-            t_low = term.lower()
-            if t_low in lowered_window:
-                matched_terms.add(term)
-                term_w = float(_query_term_weight(term))
-                idf = idf_weights.get(term, 1.0)
-                score += term_w * idf
-
-        matched_count = len(matched_terms)
-        if matched_count >= 2:
-            score += matched_count * 4.0
-
-        if _looks_like_boilerplate(window_text):
-            score -= 20.0
-
-        scored_windows.append((score, -start_idx, window_indices))
-
-    # スコア上位順にソート（同点時は start_idx が小さい先頭文を優先）
-    scored_windows.sort(key=lambda item: (item[0], item[1]), reverse=True)
-
-    selected_indices: set[int] = set()
-    for score, _, indices in scored_windows:
-        if score <= 0.0 and selected_indices:
-            continue
-        candidate_indices = sorted(selected_indices | set(indices))
-        total_len = sum(len(sentences[k]) for k in candidate_indices) + max(0, len(candidate_indices) - 1)
-        if total_len <= max_chars:
-            selected_indices.update(indices)
-        elif not selected_indices:
-            for idx in indices:
-                cand = sorted(selected_indices | {idx})
-                cand_len = sum(len(sentences[k]) for k in cand) + max(0, len(cand) - 1)
-                if cand_len <= max_chars:
-                    selected_indices.add(idx)
-            break
-
-    if not selected_indices:
-        for i in range(n):
-            cand = sorted(selected_indices | {i})
-            cand_len = sum(len(sentences[k]) for k in cand) + max(0, len(cand) - 1)
-            if cand_len <= max_chars:
-                selected_indices.add(i)
-            else:
-                break
-
-    sorted_indices = sorted(selected_indices)
-    extracted = " ".join(sentences[k] for k in sorted_indices)
-    return truncate_text(extracted, max_chars)
-
-
-# ---------------------------------------------------------------------------
-# Helper Loaders & Fallbacks
-# ---------------------------------------------------------------------------
-
-from front.hutaba.tools import (
-    _MissingImgHelpers,
-    _load_chrome_mcp_img_helpers,
-)
-from front.x.loader import (
-    _MissingXComHelpers,
-    _load_chrome_mcp_xcom_helpers,
-)
-
-
-# ---------------------------------------------------------------------------
-# Term candidate / cache
-# ---------------------------------------------------------------------------
-
-
-def _normalize_candidate_term(term: str) -> str:
-    value = _compact_whitespace(term)
-    value = value.strip("「」『』\"'()（）[]【】.,!?！？:：")
-    return value
-
-
-_KATAKANA_TO_HIRAGANA = str.maketrans(
-    "ァアィイゥウェエォオカガキギクグケゲコゴサザシジスズセゼソゾタダチヂッツヅテデトドナニヌネノハバパヒビピフブプヘベペホボポマミムメモャヤュユョヨラリルレロヮワヰヱヲンヴヵヶ",
-    "ぁあぃいぅうぇえぉおかがきぎくぐけげこごさざしじすずせぜそぞただちぢっつづてでとどなにぬねのはばぱひびぴふぶぷへべぺほぼぽまみむめもゃやゅゆょよらりるれろゎわゐゑをんゔゕゖ",
-)
-
-_DEMONSTRATIVE_TERMS_HIRAGANA = frozenset({
-    "こいつ", "そいつ", "あいつ", "どいつ",
-    "こやつ", "そやつ", "あやつ",
-    "これ", "それ", "あれ", "どれ",
-    "ここ", "そこ", "あそこ",
-    "こっち", "そっち", "あっち", "どっち",
-    "この", "その", "あの", "どの",
-    "あなた",
-})
-
-
-def _is_demonstrative_term(term: str) -> bool:
-    """候補語が指示代名詞（または人称代名詞「あなた」）であるかをカナ折り畳みで判定する。"""
-    raw = str(term or "").strip()
-    if not raw or raw == "ドイツ":
-        return False
-    folded = raw.translate(_KATAKANA_TO_HIRAGANA)
-    return folded in _DEMONSTRATIVE_TERMS_HIRAGANA
-
-
-def _known_term_cache_key(term: str) -> str:
-    return _normalize_candidate_term(term).lower()
-
-
-def _prune_known_term_cache(*, now: float | None = None) -> None:
-    now_value = float(now if now is not None else time.monotonic())
-    ttl_sec = _known_term_cache_ttl_sec()
-    expired_before = now_value - ttl_sec
-
-    stale_keys = [key for key, seen_at in _known_term_cache.items() if float(seen_at or 0.0) < expired_before]
-    for key in stale_keys:
-        _known_term_cache.pop(key, None)
-
-    max_size = _known_term_cache_max_size()
-    while len(_known_term_cache) > max_size:
-        _known_term_cache.popitem(last=False)
-
-
-def _clear_known_term_cache() -> None:
-    _known_term_cache.clear()
 
 
 def _remember_known_term(term: str) -> None:
@@ -804,19 +291,6 @@ def _remember_known_terms_from_text(text: str) -> None:
         _remember_known_term(explicit)
     for term in extract_named_term_candidates(text):
         _remember_known_term(term)
-
-
-def _is_known_term_cached(term: str) -> bool:
-    key = _known_term_cache_key(term)
-    if not key:
-        return False
-    _prune_known_term_cache()
-    return key in _known_term_cache
-
-
-# ---------------------------------------------------------------------------
-# Specialized term detection
-# ---------------------------------------------------------------------------
 
 
 def _looks_like_specialized_unknown_term(term: str) -> bool:
@@ -846,161 +320,10 @@ def _looks_like_specialized_unknown_term(term: str) -> bool:
     return False
 
 
-_SCIENTIFIC_NOTATION_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])[-+]?(?:\d+(?:\.\d+)?|\.\d+)[eE][+-]?\d+(?![A-Za-z0-9_])"
-)
-_MATH_CALCULATION_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_])\d+\s*[\+\-\*\/×÷^]\s*\d+"
-)
-_MATH_EXPLANATION_PATTERN = re.compile(
-    r"(?:10の(?:累乗|べき乗|乗)|指数(?:表記)?|科学(?:的)?表記|累乗を表す|記号[「『\"']?[eE][」』\"']?の意味)",
-    re.IGNORECASE,
-)
-
-
-def looks_like_scientific_notation_or_math(text: str) -> bool:
-    """発言が科学的指数表記（例: 12e23, 1e10 等）や単純計算式、数学的表記の意味質問であるかを判定する。
-    これらは外部Web調査ではなくLLM自身の推論・数学知識で答えるべき対象である。
-    """
-    normalized = str(text or "").strip()
-    if not normalized:
-        return False
-    if _SCIENTIFIC_NOTATION_PATTERN.search(normalized):
-        return True
-    if _MATH_CALCULATION_PATTERN.search(normalized):
-        return True
-    if _MATH_EXPLANATION_PATTERN.search(normalized):
-        return True
-    return False
-
-
-_PUZZLE_ARROW_PATTERN = re.compile(r"(?:→|->|=>|⇒)")
-_PUZZLE_BLANK_PATTERN = re.compile(r"[○◯□？\?]")
-_PUZZLE_HINT_PATTERN = re.compile(
-    r"(?:^|[\s、,。])ヒント(?:[、,.:：\s]|は|として|だと)|"
-    r"(?:[0-9０-９一二三四五六七八九十]+(?:つ|個)?\s*)?画数(?:が|を|に|は|の|で|増|減)|"
-    r"(?:文字数|母音|子音|アナグラム|なぞなぞ|謎解き|並び替え|穴埋め|法則)(?:は|が|に|の|で|を|：|:)",
-    re.IGNORECASE,
-)
-
-
-def looks_like_puzzle_or_riddle(text: str) -> bool:
-    """発言が文字パズル、なぞなぞ、暗号の出題やヒント提示であるかを判定する。
-    これらは外部Web調査ではなくLLM自身の推論・言語知識で答えるべき対象である。
-    """
-    normalized = str(text or "").strip()
-    if not normalized:
-        return False
-
-    if _PUZZLE_HINT_PATTERN.search(normalized):
-        return True
-
-    arrow_matches = _PUZZLE_ARROW_PATTERN.findall(normalized)
-    has_blank = bool(_PUZZLE_BLANK_PATTERN.search(normalized))
-
-    if len(arrow_matches) >= 2 and has_blank:
-        return True
-    if len(arrow_matches) >= 1 and re.search(r"(?:→|->|=>|⇒)\s*[○◯□？\?]", normalized):
-        return True
-
-    return False
-
-
-_DAILY_ACTION_VERB_RE = re.compile(
-    r"(?:"
-    # 調理・食事・飲食
-    r"(?:焼く|焼いた|焼いてる|焼きます|焼こう|食べる|食べた|食べてる|食べます|食べよう|食う|食った|食ってる|食おう|飲む|飲んだ|飲んでる|飲みます|飲もう|作る|作った|作ってる|作ります|作ろう|炒める|炒めた|炒めてる|炒めよう|煮る|煮た|煮てる|煮よう|茹でる|茹でた|茹でてる|茹でよう|揚げる|揚げた|揚げてる|揚げよう|炊く|炊いた|炊いてる|温める|温めた|温めてる|自炊|料理する|調理する)"
-    r"|"
-    # 購買・入手
-    r"(?:買っ(?:てきた|た|てくる|てみた)|買います|買いに行く|買おう|ポチっ(?:た|てる)|届い(?:た|てる)|仕入れ(?:た|てきた)|注文し(?:た|てる))"
-    r"|"
-    # 移動・外出・生活・作業
-    r"(?:に?行く|行っ(?:た|てきた|てくる)|行きます|行こう|帰る|帰っ(?:た|てきた)|帰宅し(?:た|てる)|出かけ(?:る|た|てる)|散歩し(?:る|た|てる)|寝る|寝た|起きた|昼寝し(?:る|た|てる)|作業し(?:る|た|てる)|掃除し(?:る|た|てる)|洗濯し(?:る|た|てる)|片付け(?:る|た|てる)|遊(?:ぶ|んだ|んでる)|プレイし(?:る|た|てる))"
-    r")",
-    re.IGNORECASE,
-)
-
-
-def looks_like_daily_action_or_monologue(text: str) -> bool:
-    """発言が日常行動報告、調理・食事、購買、近況独白などの平文であるかを判定する。
-
-    疑問符（? / ？）や質問表現（「って何」「とは」「教えて」「知ってる」等）を含まず、
-    「〜で焼く」「〜食べる」「〜買ってきた」「〜に行く」などの日常行動・独白である場合、
-    未知カタカナ語が含まれていてもスラング/未知語Webリサーチ誤爆を抑制する。
-    """
-    normalized = str(text or "").strip()
-    if not normalized:
-        return False
-
-    # 1. URLが含まれる場合はWebリサーチ対象として保護
-    if extract_urls(normalized):
-        return False
-
-    # 2. 疑問符が含まれる場合は質問文とみなす
-    if any(q in normalized for q in ("?", "？")):
-        return False
-
-    # 3. 調査・検索・出典要求キーワードが含まれる場合はリサーチ対象
-    if _contains_any_keyword(normalized, _RESEARCH_REQUEST_KEYWORDS + _SOURCE_REQUEST_KEYWORDS):
-        return False
-
-    # 4. 疑問詞・質問表現・説明要求マーカーが含まれる場合は除外
-    question_markers = (
-        "って何", "ってなに", "とは何", "とはなに", "何それ", "なにそれ", "何者",
-        "の意味", "どういうこと", "どういう意味", "どう思う", "どうですか", "どうなの", "どうなん",
-        "教えて", "教えろ", "説明して", "説明しろ", "知ってる", "知ってますか", "知ってる？",
-        "何", "なに", "誰", "だれ", "どう", "どこ", "いつ", "なぜ", "なんで",
-        "kwsk", "方法", "やり方", "やりかた", "仕方", "しかた",
-        "聞きたい", "困って", "途方に暮れ", "どうすりゃ", "どうすれば",
-        "してる人いない", "やってる人いない", "いい方法", "代替", "対策",
-    )
-    if any(marker in normalized for marker in question_markers):
-        return False
-
-    # 5. 「とは」「というのは」などの定義質問文の除外
-    if "とは" in normalized or "というのは" in normalized:
-        return False
-
-    # 6. ファクトチェック・シミュレーション疑問・画像特定要求の除外
-    if looks_like_fact_check_or_verification(normalized):
-        return False
-    if looks_like_simulation_or_impact_verification(normalized):
-        return False
-    if looks_like_image_search_request(normalized):
-        return False
-
-    # 7. 日常行動・調理・食事・購買・生活独白パターンの検出
-    if _DAILY_ACTION_VERB_RE.search(normalized):
-        return True
-
-    return False
-
-
 _PREFERENCE_PREFIX_RE = re.compile(
     r"(?:好き(?:な)?|推し(?:の)?|お気に入り(?:の)?|おすすめ(?:の)?|オススメ(?:の)?|好み(?:の)?|一番(?:好き(?:な)?)?)\s*$",
     re.IGNORECASE,
 )
-
-
-def _is_greeting_or_pure_chitchat(text: str) -> bool:
-    """発言が一般的な挨拶・相槌・笑い表現などの定型句だけで構成されているかを判定する。"""
-    cleaned = _compact_whitespace(re.sub(r"[!！?？〜～wW。、.\s\-_/]+", "", text)).lower()
-    if not cleaned:
-        return True
-    greetings = {
-        # 挨拶
-        "こんにちは", "こんにちわ", "こんばんは", "こんばんわ", "おはよう", "おやすみ",
-        "お疲れ様", "お疲れ様です", "お疲れ", "おつかれ", "おつかれさま", "よろしく",
-        "よろしくお願いします", "よろしくね", "ありがとう", "ありがとうございます",
-        "サンキュー", "どうも", "バイバイ", "またね", "じゃあね",
-        # 相槌・返事・日常リアクション
-        "なるほど", "そうなんだ", "確かに", "たしかに", "それな", "わかる", "わかります",
-        "うん", "はい", "いいえ", "ううん", "了解", "了解です", "りょ", "オッケー", "おっけー",
-        "オーケー", "ok", "草", "笑", "ワロタ", "草生える", "すげえ", "すごい", "やばい",
-        # 動作確認・テスト
-        "テスト", "てすと", "チェック",
-    }
-    return cleaned in greetings
 
 
 def extract_explicit_research_term(text: str) -> str:
@@ -1181,7 +504,7 @@ def extract_named_term_candidates(text: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Context URL reference detection
+# Context URL reference & Deep-dive wrapper
 # ---------------------------------------------------------------------------
 
 
@@ -1265,55 +588,6 @@ def _looks_like_context_url_reference(text: str, is_conversational: bool = False
     )
     if has_strong_action and not is_conversational and not has_explicit_topic:
         return True
-        
-    return False
-
-
-def _looks_like_context_term_reference(text: str) -> bool:
-    """Return True when the latest utterance clearly asks about a term in context."""
-    normalized = _compact_whitespace(_strip_urls(text))
-    if not normalized:
-        return False
-    has_target = _contains_any_keyword(normalized, ("これ", "それ", "あれ", "この", "その", "さっき", "今の"))
-    has_explanation = _contains_any_keyword(normalized, _EXPLANATION_KEYWORDS) or any(
-        marker in normalized for marker in ("?", "？")
-    )
-    return bool(has_target and has_explanation)
-
-
-# ---------------------------------------------------------------------------
-# Deep-dive followup detection
-# ---------------------------------------------------------------------------
-
-
-def _extract_ordinal_index(text: str) -> int | None:
-    """テキストから序数インデックスを抽出する。見つからなければ None。"""
-    for token, idx in _ORDINAL_TO_INDEX.items():
-        if token in text:
-            return idx
-    return None
-
-
-def _is_explicit_fresh_research_request(text: str, cached_mode: str, xcom: Any, img_helper: Any) -> bool:
-    """直前キャッシュの深掘りではなく、新規取得として扱うべき明示要求を判定する。"""
-    normalized = str(text or "").strip()
-    if not normalized:
-        return False
-
-    if cached_mode == "x_timeline":
-        try:
-            return bool(xcom.is_x_timeline_request(normalized))
-        except Exception:
-            return False
-
-    if cached_mode == "img_top5":
-        try:
-            if hasattr(img_helper, "is_img_top_request") and img_helper.is_img_top_request(normalized):
-                return True
-            if hasattr(img_helper, "is_img_thread_url") and img_helper.is_img_thread_url(normalized):
-                return True
-        except Exception:
-            return False
 
     return False
 
@@ -1325,79 +599,14 @@ def detect_deepdive_followup(
     xcom: Any = None,
     img_helper: Any = None,
 ) -> dict[str, Any]:
-    if xcom is None:
-        xcom = _xcom
-    if img_helper is None:
-        img_helper = _img_helper
-    """直前の調査結果に対する深掘りフォローアップかどうかを判定する。
-
-    Args:
-        user_text: ユーザーの最新メッセージ
-        last_research_cache: _channel_research_cache[cid] の値
-        xcom: X.com ヘルパーモジュール
-        img_helper: img2channet ヘルパーモジュール
-
-    Returns:
-        {
-            "is_deepdive": bool,
-            "deepdive_mode": str,    # "img_thread" / "x_deepdive" / ""
-            "target_url": str,       # img_thread の場合のURL（空文字の場合あり）
-            "reason": str,
-        }
-    """
-    _no_deepdive: dict[str, Any] = {
-        "is_deepdive": False,
-        "deepdive_mode": "",
-        "target_url": "",
-        "reason": "",
-    }
-
-    if not last_research_cache or not isinstance(last_research_cache, dict):
-        return _no_deepdive
-
-    cached_at = float(last_research_cache.get("timestamp", 0.0) or 0.0)
-    if cached_at > 0 and (time.monotonic() - cached_at) > _DEEPDIVE_CACHE_TTL_SEC:
-        return _no_deepdive
-
-    cached_mode = str(last_research_cache.get("mode") or "").strip()
-    normalized = str(user_text or "").strip()
-    if _is_explicit_fresh_research_request(normalized, cached_mode, xcom, img_helper):
-        return _no_deepdive
-
-    if cached_mode == "img_top5":
-        if not _contains_any_keyword(normalized, _IMG_DEEPDIVE_FOLLOWUP_KEYWORDS):
-            return _no_deepdive
-
-        threads: list[dict] = list(last_research_cache.get("threads") or [])
-        target_url = ""
-        ordinal_idx = _extract_ordinal_index(normalized)
-        if threads:
-            if ordinal_idx is not None and ordinal_idx < len(threads):
-                target_url = str(threads[ordinal_idx].get("url") or "").strip()
-            else:
-                best = max(threads, key=lambda t: int(t.get("res_count") or 0), default=None)
-                if best:
-                    target_url = str(best.get("url") or "").strip()
-
-        return {
-            "is_deepdive": True,
-            "deepdive_mode": "img_thread",
-            "target_url": target_url,
-            "reason": "img_top5へのフォローアップ",
-        }
-
-    if cached_mode == "x_timeline":
-        if not _contains_any_keyword(normalized, _X_DEEPDIVE_FOLLOWUP_KEYWORDS):
-            return _no_deepdive
-
-        return {
-            "is_deepdive": True,
-            "deepdive_mode": "x_deepdive",
-            "target_url": "",
-            "reason": "x_timelineへのフォローアップ",
-        }
-
-    return _no_deepdive
+    """直前の調査結果に対する深掘りフォローアップかどうかを判定する。"""
+    return _detect_deepdive_followup_impl(
+        user_text,
+        last_research_cache,
+        xcom=_xcom if xcom is None else xcom,
+        img_helper=_img_helper if img_helper is None else img_helper,
+        ttl_sec=_DEEPDIVE_CACHE_TTL_SEC,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1461,123 +670,6 @@ def _has_character_dialogue_meme(text: str) -> tuple[bool, list[str]]:
     return has_meme, found_terms
 
 
-def _build_context_enriched_query(
-    user_text: str,
-    context: str,
-    named_terms: list[str],
-    context_named_terms: list[str],
-    *,
-    has_dialogue_meme: bool = False,
-    dialogue_terms: list[str] | None = None,
-) -> str:
-    """最新発言の固有名詞と直近文脈の共起固有名詞（Context Co-occurrence）を
-
-    結合した検索クエリを生成する。
-    """
-    base_terms: list[str] = []
-    seen_lower: set[str] = set()
-
-    for t in (dialogue_terms or []) + named_terms:
-        if not t:
-            continue
-        key = t.lower()
-        if key not in seen_lower:
-            seen_lower.add(key)
-            base_terms.append(t)
-
-    if not base_terms:
-        return _choose_query(user_text, context)
-
-    ctx_terms_to_add: list[str] = []
-    for ct in context_named_terms:
-        if not ct:
-            continue
-        key = ct.lower()
-        if key not in seen_lower:
-            seen_lower.add(key)
-            ctx_terms_to_add.append(ct)
-            if len(ctx_terms_to_add) >= 2:
-                break
-
-    terms_to_join = base_terms[:3] + ctx_terms_to_add
-    if terms_to_join:
-        return " ".join(terms_to_join)
-
-    return _choose_query(user_text, context)
-
-
-def _choose_query(user_text: str, context: str) -> str:
-    from lib.discord_utils import strip_discord_mentions
-    clean_user = strip_discord_mentions(user_text)
-    user_candidate = _compact_whitespace(_strip_urls(clean_user))
-    if user_candidate:
-        return user_candidate
-
-    urls = extract_urls(clean_user or user_text)
-    if urls:
-        return urls[0]
-    return ""
-
-
-
-def looks_like_user_teaching_or_definition(text: str) -> bool:
-    """ユーザーがAIに知識・設定・定義を教えている文かどうかを判定する。
-
-    例:
-    - 「ワスとは、2026年8月28日に〜キャラクターの名称です。〜の姿がワスです」
-    - 「玉ちゃんはホモです。覚えてください。」
-    - 「〇〇は〜のことだよ」
-    """
-    normalized = str(text or "").strip()
-    if not normalized:
-        return False
-
-    # 疑問表現・調査要求表現が含まれている場合は除外
-    has_question_or_query = any(
-        marker in normalized
-        for marker in (
-            "?", "？", "何", "なに", "誰", "だれ", "どう", "どこ", "いつ", "なぜ", "なんで",
-            "教えて", "教えろ", "説明して", "説明しろ", "調べて", "調べろ", "検索して", "検索しろ",
-            "知ってる", "知ってる？", "kwsk", "どういうこと", "何者", "ソース", "出典",
-        )
-    )
-    if has_question_or_query:
-        return False
-
-    # 記憶・教示・定義構文の検出
-    if any(mem_req in normalized for mem_req in ("覚えて", "記憶して", "おぼえて")):
-        return True
-
-    definition_endings = (
-        "です", "である", "のこと", "のことです", "の事", "の事です",
-        "の名称", "の名称です", "の名前", "の名前です", "の姿", "の姿です",
-        "キャラクター", "キャラクターです", "キャラです", "キャラ",
-        "だよ", "だね", "なんだ", "だ。", "です。", "である。", "こと。", "名称。"
-    )
-    if "とは" in normalized and any(normalized.endswith(ending) for ending in definition_endings):
-        return True
-
-    if any(marker in normalized for marker in ("の名称", "の名前", "の姿が", "のことです", "のことだよ")) and any(
-        normalized.endswith(ending) for ending in definition_endings
-    ):
-        return True
-
-    return False
-
-
-_CONTEXT_LINE_SPEAKER_PREFIX_RE = re.compile(
-    r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)?"
-    r"[^:：\n]{1,48}?"
-    r"(?:\s*(?:\[(?:独立発言|>>[^\]]+)\]|（>>[^）]+）|\(>>[^)]+\)))?"
-    r"\s*[:：]\s*"
-)
-_CONTEXT_REPLY_BRACKET_RE = re.compile(
-    r"\[>>[^\]]+\]|（(?:あなたの「[^」]*」|[^）]+?)への返信）|\((?:>>[^)]+|[^)]+?への返信)\)"
-)
-_SENRYU_YOMITE_LINE_RE = re.compile(r"^\s*詠み手\s*[:：].*$", re.MULTILINE)
-_QUESTION_PATTERNS: re.Pattern[str] = re.compile(
-    r"[?？]|(?:って(?:何|なに)|(?<!こ)とは(?:何|なに)?|教えて|知ってる|ですか|ますか|でしょうか)"
-)
 _DERIVATION_CONFIRMATION_MARKERS = ("ってことは", "ということは", "って事は")
 
 
@@ -1592,88 +684,16 @@ def _collect_rule_trigger_flags(
     is_fact_check: bool | None = None,
 ) -> dict[str, Any]:
     """返信前調査ルールで使用するURL・時事・専門仕様・真偽検証等のトリガー群を集約判定する。"""
-    user_urls = extract_urls(normalized_user_text)
-    # 内部システムメモ（System: や 内心のメモ:）に記載されたURLはユーザーが指示したものではないため除外
-    clean_context_lines = [
-        line for line in normalized_context.splitlines()
-        if not (line.strip().startswith("System:") or "内心のメモ:" in line or line.strip().startswith("system:"))
-    ]
-    clean_context_text = "\n".join(clean_context_lines)
-    clean_combined = "\n".join(part for part in (normalized_user_text, clean_context_text) if part).strip()
-    context_urls = extract_urls(clean_context_text)
-
-    context_url_reference = (
-        bool(context_urls)
-        and not user_urls
-        and _looks_like_context_url_reference(normalized_user_text, is_conversational=conversational_followup)
+    return _collect_rule_trigger_flags_impl(
+        normalized_user_text,
+        normalized_context,
+        xcom=xcom,
+        img_helper=img_helper,
+        conversational_followup=conversational_followup,
+        mode=mode,
+        is_fact_check=is_fact_check,
+        context_url_ref_fn=_looks_like_context_url_reference,
     )
-    urls = user_urls or (context_urls if context_url_reference else [])
-    url_present = bool(urls)
-    x_timeline_flag = bool(xcom is not None and xcom.is_x_timeline_request(normalized_user_text))
-    x_search_flag = bool(xcom is not None and hasattr(xcom, "is_x_search_request") and xcom.is_x_search_request(normalized_user_text))
-    img_top5_flag = bool(img_helper is not None and img_helper.is_img_top_request(normalized_user_text))
-    user_img_thread = bool(img_helper is not None and hasattr(img_helper, "is_img_thread_url") and img_helper.is_img_thread_url(normalized_user_text))
-    context_img_thread = bool(context_url_reference and img_helper is not None and hasattr(img_helper, "is_img_thread_url") and img_helper.is_img_thread_url(clean_combined))
-    img_thread_flag = user_img_thread or context_img_thread
-    source_request = _contains_any_keyword(normalized_user_text, _SOURCE_REQUEST_KEYWORDS)
-    simulation_impact_flag = looks_like_simulation_or_impact_verification(normalized_user_text, normalized_context)
-    image_search_req = looks_like_image_search_request(normalized_user_text)
-    image_context_present = has_image_context(normalized_user_text, normalized_context)
-    image_search_flag = bool(image_search_req and image_context_present)
-    research_request = (
-        source_request
-        or _contains_any_keyword(normalized_user_text, _RESEARCH_REQUEST_KEYWORDS)
-        or simulation_impact_flag
-        or image_search_flag
-    )
-    recency_flag = (
-        x_timeline_flag
-        or x_search_flag
-        or _contains_any_keyword(normalized_user_text, _RECENCY_KEYWORDS)
-        or bool(_YEAR_OR_DATE_RE.search(normalized_user_text))
-    )
-    # 「まだ〜してないよ」等の疑問符を含まない個人の過去・未消化報告で、他の時事語（最新・今日・現在・ニュース等）がない場合は recency_flag を立てない
-    if recency_flag and "まだ" in normalized_user_text:
-        other_recency_kws = tuple(kw for kw in _RECENCY_KEYWORDS if kw not in ("まだ", "配布"))
-        has_other_recency = any(kw in normalized_user_text for kw in other_recency_kws)
-        has_question = "?" in normalized_user_text or "？" in normalized_user_text or bool(_QUESTION_PATTERNS.search(normalized_user_text))
-        if not has_other_recency and not has_question:
-            recency_flag = False
-    news_flag = _contains_any_keyword(normalized_user_text, _NEWS_KEYWORDS)
-    product_spec_flag = _contains_any_keyword(normalized_user_text, _PRODUCT_SPEC_KEYWORDS)
-    topic_inquiry = detect_topic_opinion_inquiry(normalized_user_text)
-    topic_opinion_flag = bool(topic_inquiry.get("is_opinion_inquiry"))
-    consultation_inquiry = detect_consultation_or_problem_solving_inquiry(normalized_user_text, normalized_context)
-    consultation_flag = bool(consultation_inquiry.get("is_consultation_inquiry"))
-    if is_fact_check is True:
-        matched_fc_pattern = "explicit_is_fact_check"
-    elif is_fact_check is False:
-        matched_fc_pattern = ""
-    elif str(mode or "").strip().lower() in {"fact_check", "factcheck", "deep", "deep_research"}:
-        matched_fc_pattern = f"mode:{mode}"
-    else:
-        matched_fc_pattern = get_matched_fact_check_pattern(normalized_user_text, normalized_context)
-    fact_check_flag = bool(matched_fc_pattern)
-    derivation_hard_trigger = bool(
-        url_present or source_request or research_request or recency_flag
-        or news_flag or product_spec_flag or fact_check_flag
-        or img_thread_flag or img_top5_flag or x_timeline_flag
-        or x_search_flag or image_search_flag
-        or topic_opinion_flag or consultation_flag or simulation_impact_flag
-    )
-    return {
-        "clean_context_text": clean_context_text, "clean_combined": clean_combined,
-        "context_url_reference": context_url_reference, "urls": urls, "url_present": url_present,
-        "x_timeline_flag": x_timeline_flag, "x_search_flag": x_search_flag,
-        "img_top5_flag": img_top5_flag, "img_thread_flag": img_thread_flag,
-        "source_request": source_request, "simulation_impact_flag": simulation_impact_flag,
-        "image_search_flag": image_search_flag, "research_request": research_request,
-        "recency_flag": recency_flag, "news_flag": news_flag, "product_spec_flag": product_spec_flag,
-        "topic_inquiry": topic_inquiry, "topic_opinion_flag": topic_opinion_flag,
-        "consultation_inquiry": consultation_inquiry, "consultation_flag": consultation_flag,
-        "matched_fc_pattern": matched_fc_pattern, "fact_check_flag": fact_check_flag,
-        "derivation_hard_trigger": derivation_hard_trigger,
-    }
 
 
 def _looks_like_derivation_confirmation_question(
@@ -1716,28 +736,6 @@ def _looks_like_derivation_confirmation_question(
     return not bool(has_hard_trigger)
 
 
-def _strip_context_speaker_and_meta_labels(context_text: str) -> str:
-    """会話履歴テキストから『[HH:MM] 話者名 [>>返信先 への返信]:』のプレフィックスや『詠み手:』行を除去し、本文のみを返す。"""
-    if not context_text:
-        return ""
-    cleaned_lines: list[str] = []
-    for raw_line in str(context_text).splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith(("System:", "system:")) or "内心のメモ:" in line:
-            continue
-        if _SENRYU_YOMITE_LINE_RE.match(line):
-            continue
-        # 先頭の [HH:MM] 話者名 [>>...]: を除去
-        body = _CONTEXT_LINE_SPEAKER_PREFIX_RE.sub("", line)
-        # 文中に残った [>>... への返信] 等のブラケットも除去
-        body = _CONTEXT_REPLY_BRACKET_RE.sub(" ", body).strip()
-        if body:
-            cleaned_lines.append(body)
-    return "\n".join(cleaned_lines)
-
-
 def detect_reply_research_rules(
     user_text: str,
     context: str = "",
@@ -1773,33 +771,13 @@ def detect_reply_research_rules(
 
     context_named_terms: list[str] = []
     if normalized_context:
-        _speaker_re = re.compile(
-            r"^(?:\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)?([^\[\(:：\n]+?)\s*(?:\[[^\]]*\]|\([^)]*\))?\s*[:：]",
-            re.M,
-        )
-        context_speakers = {m.group(1).strip() for m in _speaker_re.finditer(normalized_context) if m.group(1).strip()}
-        # 本文中の相手呼びかけ（例: 「マーモンさん」等）からも話者・相手呼称を抽出して除外
-        _honorific_re = re.compile(r"([A-Za-z0-9ァ-ヶー一-龥]{2,})(?:さん|くん|君|ちゃん|様|氏)")
-        for m in _honorific_re.finditer(normalized_context):
-            h_name = m.group(1).strip()
-            if h_name:
-                context_speakers.add(h_name)
-
         context_bodies_only = _strip_context_speaker_and_meta_labels(normalized_context)
         raw_context_terms = extract_named_term_candidates(context_bodies_only)
-        user_terms_lower = {ut.lower() for ut in named_terms}
-        _role_stop = {"assistant", "user", "system", "bot"}
-        for ct in raw_context_terms:
-            ct_clean = ct.strip()
-            if (
-                not ct_clean
-                or ct_clean.lower() in _role_stop
-                or any(ct_clean == sp or sp.startswith(ct_clean) or ct_clean in sp for sp in context_speakers)
-            ):
-                continue
-            if ct_clean.lower() not in user_terms_lower and ct_clean not in context_named_terms:
-                context_named_terms.append(ct_clean)
-        context_named_terms = context_named_terms[:3]
+        context_named_terms = _filter_context_named_terms(
+            normalized_context,
+            raw_context_terms,
+            named_terms,
+        )
 
     conversational_followup = _looks_like_conversational_preference_followup(
         normalized_user_text,
@@ -1830,7 +808,7 @@ def detect_reply_research_rules(
     recency_flag: bool = _flags["recency_flag"]
     news_flag: bool = _flags["news_flag"]
     product_spec_flag: bool = _flags["product_spec_flag"]
-    
+
     topic_inquiry: dict[str, Any] = _flags["topic_inquiry"]
     topic_opinion_flag: bool = _flags["topic_opinion_flag"]
     consultation_inquiry: dict[str, Any] = _flags["consultation_inquiry"]
@@ -1917,44 +895,12 @@ def detect_reply_research_rules(
     daily_action_suppressed = bool(daily_action_monologue and not explicit_search_or_url)
 
     raw_term_candidates = list(dict.fromkeys(([candidate_term] if candidate_term else []) + named_terms))
-    meaningful_unknown_candidates: list[str] = []
     generic_stopwords_lower = {s.lower() for s in get_generic_term_stopwords()}
-    for t in raw_term_candidates:
-        if not t:
-            continue
-        t_norm = _normalize_candidate_term(t)
-        if (
-            len(t_norm) >= 2
-            and t_norm.lower() not in generic_stopwords_lower
-            and t_norm not in _COMMON_KATAKANA_STOPWORDS
-            and not _is_demonstrative_term(t_norm)
-            and not _is_known_term_cached(t_norm)
-        ):
-            if len(t_norm) <= 3 and re.fullmatch(r"[\u4E00-\u9FFF]{1,3}", t_norm):
-                log.info(
-                    "[research-rules] suppressed slang candidate: term=%r reason=common_kanji_shape",
-                    t_norm,
-                )
-                continue
-            if 4 <= len(t_norm) <= 6 and re.fullmatch(r"[\u4E00-\u9FFF]{4,6}", t_norm):
-                is_merged_kanji = False
-                for tail_len in (2, 3):
-                    prefix_len = len(t_norm) - tail_len
-                    if 1 <= prefix_len <= 3:
-                        tail = t_norm[-tail_len:]
-                        if any(
-                            f"{tail}{marker}" in normalized_user_text
-                            for marker in ("って", "は", "が", "を", "の", "に")
-                        ):
-                            is_merged_kanji = True
-                            break
-                if is_merged_kanji:
-                    log.info(
-                        "[research-rules] suppressed slang candidate: term=%r reason=merged_kanji_shape",
-                        t_norm,
-                    )
-                    continue
-            meaningful_unknown_candidates.append(t_norm)
+    meaningful_unknown_candidates = _filter_meaningful_unknown_candidates(
+        raw_term_candidates,
+        normalized_user_text,
+        generic_stopwords_lower,
+    )
 
     has_slang_or_unknown_candidate = (
         bool(meaningful_unknown_candidates)
@@ -1995,43 +941,26 @@ def detect_reply_research_rules(
     if character_or_context_entity_trigger:
         slang_or_unknown_trigger = True
 
-    rule_reasons: list[str] = []
-    if image_search_flag:
-        rule_reasons.append("image_search_request")
-    if img_thread_flag:
-        rule_reasons.append("img_thread")
-    if img_top5_flag:
-        rule_reasons.append("img_top5")
-    if x_timeline_flag:
-        rule_reasons.append("x_timeline")
-    if x_search_flag:
-        rule_reasons.append("x_search")
-    if url_present:
-        rule_reasons.append("url_present")
-    if source_request:
-        rule_reasons.append("source_request")
-    if research_request:
-        rule_reasons.append("explicit_research_request")
-    if recency_flag:
-        rule_reasons.append("recency")
-    if news_flag:
-        rule_reasons.append("news")
-    if product_spec_flag:
-        rule_reasons.append("product_spec")
-    if unknown_term_flag:
-        rule_reasons.append("unknown_term")
-    if topic_opinion_flag:
-        rule_reasons.append("topic_opinion_inquiry")
-    if consultation_flag:
-        rule_reasons.append("consultation_problem_solving")
-    if fact_check_flag:
-        rule_reasons.append("fact_check")
-    if simulation_impact_flag:
-        rule_reasons.append("simulation_impact_verification")
-    if slang_or_unknown_trigger:
-        rule_reasons.append("slang_or_unknown_candidate")
-    if character_or_context_entity_trigger:
-        rule_reasons.append("Character_Dialogue_Or_Context_Entity_Research")
+    rule_reasons = _build_rule_reasons(
+        image_search_flag=image_search_flag,
+        img_thread_flag=img_thread_flag,
+        img_top5_flag=img_top5_flag,
+        x_timeline_flag=x_timeline_flag,
+        x_search_flag=x_search_flag,
+        url_present=url_present,
+        source_request=source_request,
+        research_request=research_request,
+        recency_flag=recency_flag,
+        news_flag=news_flag,
+        product_spec_flag=product_spec_flag,
+        unknown_term_flag=unknown_term_flag,
+        topic_opinion_flag=topic_opinion_flag,
+        consultation_flag=consultation_flag,
+        fact_check_flag=fact_check_flag,
+        simulation_impact_flag=simulation_impact_flag,
+        slang_or_unknown_trigger=slang_or_unknown_trigger,
+        character_or_context_entity_trigger=character_or_context_entity_trigger,
+    )
 
     soft_score = sum(
         1

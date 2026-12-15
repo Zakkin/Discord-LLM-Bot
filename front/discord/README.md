@@ -5,8 +5,9 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 ## 構成
 - `main.py` / `cog.py`: Discord Bot エントリポイントと `OllamaChatCog`
 - `adapter.py`: `DiscordAdapter`（`discord.Message` ⇄ `FrontEvent` / `AgentTask`）
-- `events.py` / `research_events.py`: イベント受信・調査連携・バックグラウンドタスク起動管理（感情減衰・習慣学習・定期内省・ふたば自発巡回 `_img2chan_proactive_post_task` 等）
-- `reply/`: 返信分類・通常返信・割り込み返信生成・ユーザー返信最優先譲歩（`_yield_to_user_replies`）・Harness² ランタイム接続（`harness_runtime.py`）
+- `events.py` / `events_parts/` / `research_events.py`: イベント受信・優先度キュー・静穏時間・調査連携・バックグラウンドタスク起動管理（感情減衰・習慣学習・定期内省・ふたば自発巡回 `_img2chan_proactive_post_task` 等）。`events_parts/` には共通基底・純粋関数（`base.py`）、リアクション・権限・補助ループ・プロファイル同期（`reactions_and_profiles_mixin.py`）、受動記憶・感情更新（`passive_and_emotion_mixin.py`）、Prospective フォローアップループ（`prospective_mixin.py`）を段階分割配置
+- `reply/`: 返信分類・通常返信・割り込み返信生成・ユーザー返信最優先譲歩（`_yield_to_user_replies`）・Harness² ランタイム接続（`harness_runtime.py`）。`reply_core.py` の口調マーカー正規化は `lib.text_utils.resolve_persona_tone_markers` へ統一（`_resolve_persona_tone_markers` 再エクスポート）、`reply_core_episode.py` のエピソード補助3メソッドは `harness.agent.memory_manager.post_reply_handler` へ委譲（§199 / 節92）
+  - `reply/reply_core_sending_parts/`: `reply_core_sending.py` から段階分割した送信ゲート補助関数群（`gate_helpers.py`）および送信系 Mixin メソッド群（`sending_mixin.py`、§198 / 節91）
 - `admin.py` / `harness_admin.py`: Bot稼働制御（`/bot`, `/bot_next_reply`, `!bot`）、Harness² 管理コマンド（`!bot harness`）、スラング辞書管理（`/slang`）
 - `commands/`: 歌唱・20の扉・ウミガメのスープ・画像検索
 - `lifecycle/`: モデル呼び出し・調査ライフサイクル
@@ -53,14 +54,14 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 
 ## 返信生成パイプラインの安全・品質ガード一覧 (`reply_core.py`)
 `_generate_normal_reply` では、LLMの生成テキスト送信前に以下の4段階バリデーションを順次適用します：
-1. **意味検査（Semantic Guard）**: 危険・不適切・メタ発言・事実矛盾・行為者不一致の遮断と再考リトライ（失敗時は絵文字フォールバック）
+1. **意味検査（Semantic Guard）**: 危険・不適切・メタ発言・事実矛盾・行為者不一致および自己投影・疎外感の主語取り違え（`self_projection_risk` は汎用一人称に加え `BOT_FIRST_PERSON` / `bot_name` を動的解決し、`置いていかれ` 等の疎外感・孤立表現を含め会話履歴 `context_lines` 付きで `inspect_reply_semantics` へ回付し、`subject_swap` / `self_projection` / `incoherent` 検知時は専用再考注記で再生成）の遮断と再考リトライ（失敗時は絵文字フォールバック）
 2. **固有名詞グラウンディング検査 (`find_ungrounded_person_names`)**: 会話文脈に存在しない架空人名・捏造比喩の検知・再考リトライ・文除去サニタイズ
 3. **ペルソナ口調検査 (`find_persona_tone_loss`)**:
    - 語尾や一人称の喪失、掲示板常体、無個性な説明口調を検知。
    - 違反時は再考注記を付与して1回だけ再生成（`_call_reply_model_or_fallback`）。
    - 再生成でも回復しなかった場合は会話の停止を避けるため原文を採用し、警告ログ（`[PERSONA_TONE] 再生成でも口調が回復しなかったため原文を採用`）を記録。
    - 例外発生時も返信処理を継続（try/except）。
-   - 設定: `DISCORD_PERSONA_TONE_CHECK_ENABLED`（既定: True）、`DISCORD_PERSONA_TONE_EXEMPT_MAX_CHARS`（既定: 20）、`BOT_FIRST_PERSON`、`PERSONA_TONE_MARKERS`（カンマ区切り文字列またはシーケンスでペルソナ語尾マーカーを指定。未指定時は既定マーカー）。
+   - 設定: `DISCORD_PERSONA_TONE_CHECK_ENABLED`（既定: True）、`DISCORD_PERSONA_TONE_EXEMPT_MAX_CHARS`（既定: 20）、`BOT_FIRST_PERSON`、`PERSONA_TONE_MARKERS`（カンマ区切り文字列またはシーケンスでペルソナ語尾マーカーを指定。未指定時は既定マーカー。正規化は `lib.text_utils.resolve_persona_tone_markers` へ統一し `reply_core._resolve_persona_tone_markers` として再エクスポート）。
 4. **短文化謝罪サニタイズ (`_sanitize_frustrated_apology`)**: ユーザーの苛立ち・訂正時における過剰謝罪や泥沼化の防止
 
 ## 返信生成パイプラインと VRAM 最適化（GPU / CPU オフロード制御）
@@ -115,7 +116,17 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 - **多重防御とモック完結設計**:
   - `_get_img2chan_helper` によるドメインヘルパー呼び出しと正規表現抽出のフォールバック機構を備え、他サブプロジェクトの作業状況に依存せず単体完結で安全に機能します。
 
-## 返信送信モードと削除済みメッセージ破棄 (`reply_core.py`)
+## 返信送信モードと削除済みメッセージ破棄 (`reply_core.py`, `classifier.py`, `sending_mixin.py`)
+- **直接リプライ vs 通常レス（エアリプ）の自然な使い分け (`classifier.py`, `sending_mixin.py` / §95)**:
+  - 人間同士の Discord 会話作法に合わせ、`human_gap`（対象発言より後の人間発言件数。Bot 発言・`System:` 内心メモは除外）に応じて決定論的に使い分けます。判定理由は `[REPLY_MODE] direct=... reason=... gap=... elapsed=... is_direct=...` の `INFO` ログとして記録されます。
+  - **`human_gap == 0`（直前発言のすぐ直下）**: 通常会話（`is_direct=False`）は疑問文・ツッコミ・推論遅延を含め通常レスを優先し、経過時間が `REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD`（既定 `300.0` 秒）以上になった場合のみ直接リプライへ切り替えます。`is_direct=True` 時も、`DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED`（既定 `True`）有効かつメンション無しの Bot 返信継続（`reference` あり・`mentions` なし）かつ `DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS`（既定 `120` 文字）以下の短文雑談は通常レスを許容します（明示メンション・長文回答・`gap >= 1` は直接リプライを維持）。
+  - **`human_gap >= 1`（間に人間発言が 1 件以上挟まり）**: 経過時間 60 秒以上（`REPLY_ELAPSED_SEC_THRESHOLD`）・`REPLY_GAP_THRESHOLD`（既定 `4` 件）以上・`is_direct=True`・別ユーザー割り込み時は直接リプライを強制します。同一ユーザー連投のみの場合はトピック割り込み・指示代名詞キーワード不足・1対1対話スタンス（非質問感嘆「〜じゃないですか」「〜じゃないんですか」「〜くないですか」「！？」「？！」は除外）で細分化判定します。
+  - **新規設定キー（未定義時は既定値を使用）**:
+    - `REPLY_GAP_ZERO_ELAPSED_SEC_THRESHOLD`（`float`, 既定 `300.0`）: `human_gap == 0` 時に直接リプライへ切り替える経過秒数閾値
+    - `DIRECT_REPLY_IMMEDIATE_PLAIN_ENABLED`（`bool`, 既定 `True`）: メンション無しの Bot 返信継続かつ `human_gap == 0` の短文雑談で通常レスを許容
+    - `DIRECT_REPLY_IMMEDIATE_PLAIN_MAX_CHARS`（`int`, 既定 `120`）: 上記で通常レスを許容する最大文字数（超過する長文回答は直接リプライ維持）
+- **ステール（陳腐化）返信判定の時系列後続カウント (`classifier.py`)**:
+  - `_calculate_gap` / `_calculate_human_gap` はキャッシュ内インデックス差に加え、メッセージ ID およびタイムスタンプ（`created_at_ts`）による時系列後続カウント（`max` 採用、`collections.deque` スライス禁止維持）を併用します。キュー未登録または処理中盤でキャッシュ末尾へ遅延追記されたメッセージでも、120秒超かつ後続の人間メッセージ2件以上の自発返信を確実にドロップ（`is_stale_reply`）します。
 - **削除済みメッセージへの返信破棄 (`_reply_to_message` / `_send_reply`)**:
   - 返信対象メッセージがユーザーにより削除済み（`discord.NotFound` または 50035 `Unknown message`）の場合、メンションでない返信（`is_direct=False`）はチャンネル通常投稿へ切り替えず安全に破棄（`ReplyTargetDeletedError` 送出・`_send_reply` は `return None`）します。本人が取り消した発言について公の場で言及するプライバシー侵害や会話の破綻を防止します。
   - メンション返信（`is_direct=True`）の場合は、ユーザーがBot宛てに明確に呼びかけた応答性を確保するため、従来どおりチャンネル通常投稿へ切り替えます。
@@ -193,4 +204,21 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
   - `REPLY_PRE_SEND` へ `overlay_declarative_hooks`（`order=120`、`allow_block=False`、同期キャッシュ参照のみ・DB I/O なし）を fail-open で登録。
 - **管理コマンド (`harness_admin.py`, `admin.py`)**:
   - `!bot harness` テキストコマンドから `status` / `diff` / `approve` / `rollback` / `experiences` を実行可能（変更系操作は `is_bot_admin_user` による管理者限定）。
+
+## テスト・実 LLM 疎通テスト (`tests/test_live_llm_discord.py`)
+- **モック単体テスト・型検査（リポジトリルートから実行）**:
+  ```bash
+  PYTHONPATH=mock_libs:. pytest --import-mode=importlib front/discord/tests ollama_bot/tests/test_reply_classifier.py
+  PYTHONPATH=mock_libs:. mypy --config-file mypy.ini front/discord
+  ```
+- **実 LLM 疎通テスト (`front/discord/tests/test_live_llm_discord.py`)**:
+  - `@pytest.mark.live_llm` と環境変数 `LIVE_LLM_TEST=1` で通常モックテストから分離されており、`LIVE_LLM_TEST=1` 未指定時は自動スキップされます。
+  - `mock_libs` を外して実環境の `aiohttp` を読み込み（冒頭で `"mock_libs" not in aiohttp.__file__` を検証）、Discord オブジェクトは `SimpleNamespace`/`AsyncMock`・DB 不使用（Discord 実送信・本番 DB 変更なし）のまま、実稼働 LLM（`OLLAMA_BASE_URL` / `OLLAMA_MODEL` / `OLLAMA_MIDDLE_MODEL` 等）に対して以下 3 点を検証します：
+    1. `ollama_bot.common.ollama_helpers.call_ollama` による短文通常返信生成と `sanitize_generated_reply` 通過
+    2. `front.discord.reply.reply_core_sending.run_semantic_send_gate`（実 LLM の `inspect_reply_semantics` 呼び出し含む）が例外なく `(text, action)` を返すこと
+    3. `test_live_llm_reply_mode_natural_switching` による実 LLM 応答の直接リプライ vs 通常レス使い分け（`gap == 0` 通常レス、別ユーザー割り込み時直接リプライ、メンション無しリプライ継続の短文通常レス）
+  - 実行コマンド（リポジトリルートから実行）:
+    ```bash
+    PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v --noconftest -o pythonpath=. -m live_llm front/discord/tests/test_live_llm_discord.py
+    ```
 

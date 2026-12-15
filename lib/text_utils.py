@@ -17,6 +17,7 @@ __all__ = [
     "extract_effective_first_clause",
     "extract_urls",
     "strip_urls",
+    "resolve_persona_tone_markers",
 ]
 
 
@@ -213,4 +214,21 @@ def strip_urls(text: str) -> str:
     """テキストからURLを除去し、空白を正規化して返す。"""
     stripped = _URL_RE.sub(" ", str(text or ""))
     return compact_whitespace(stripped)
+
+
+def resolve_persona_tone_markers(raw_val: Any) -> tuple[str, ...] | None:
+    """cfg から取得した PERSONA_TONE_MARKERS を正規化する。
+
+    str の場合はカンマ分割、list/tuple/set の場合は文字列要素を抽出。
+    空または None の場合は None を返す。
+    """
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, str):
+        items = tuple(m.strip() for m in raw_val.split(",") if m.strip())
+        return items if items else None
+    if isinstance(raw_val, (list, tuple, set)):
+        items = tuple(str(m).strip() for m in raw_val if str(m).strip())
+        return items if items else None
+    return None
 

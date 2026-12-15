@@ -14,9 +14,13 @@ if TYPE_CHECKING:
     from front.hutaba.utils import (
         _extract_img_post_body_lines,
         _extract_img_quote_line_items,
+        _extract_img_quote_lines,
+        _find_img_thread_post,
         _find_img_thread_post_cutoff_index,
+        _format_img_thread_post_header,
         _iter_img_thread_posts,
         _normalize_img_post_no,
+        _normalize_img_reply_no,
         find_img_thread_quoted_posts,
     )
 
@@ -59,64 +63,6 @@ def _resolve_hutaba_board_domain(
     """スレッド辞書やURLから 'img.2chan.net' または 'may.2chan.net' を返す。"""
     srv = _resolve_hutaba_board_server(thread, url=url, board=board)
     return f"{srv}.2chan.net"
-
-
-def _normalize_img_reply_no(value: object) -> int:
-    if isinstance(value, bool):
-        return 0
-    if isinstance(value, int):
-        return value if value > 0 else 0
-    text = str(value or "").strip()
-    if not text:
-        return 0
-    match = re.search(r">>\s*(\d+)", text)
-    if not match:
-        match = re.search(r"(?<!\d)(\d{1,4})(?!\d)", text)
-    if not match:
-        return 0
-    with contextlib.suppress(Exception):
-        reply_no = int(match.group(1))
-        if reply_no > 0:
-            return reply_no
-    return 0
-
-
-def _extract_img_quote_lines(text: object) -> list[str]:
-    return [item[1] for item in _extract_img_quote_line_items(text)]
-
-
-def _find_img_thread_post(
-    thread: dict[str, Any],
-    *,
-    post_no: str = "",
-    reply_no: int = 0,
-) -> dict[str, Any] | None:
-    normalized_post_no = _normalize_img_post_no(post_no)
-    op_post_no = _normalize_img_post_no(thread.get("op_post_no"))
-    if normalized_post_no and op_post_no and normalized_post_no == op_post_no:
-        return {
-            "post_no": op_post_no,
-            "number": 0,
-            "text": str(thread.get("op_text") or "").strip(),
-            "is_op": True,
-        }
-
-    for reply in list(thread.get("replies") or []):
-        if normalized_post_no and _normalize_img_post_no(reply.get("post_no")) == normalized_post_no:
-            return {
-                "post_no": normalized_post_no,
-                "number": int(reply.get("number") or 0),
-                "text": str(reply.get("text") or "").strip(),
-                "is_op": False,
-            }
-        if reply_no and int(reply.get("number") or 0) == reply_no:
-            return {
-                "post_no": _normalize_img_post_no(reply.get("post_no")),
-                "number": reply_no,
-                "text": str(reply.get("text") or "").strip(),
-                "is_op": False,
-            }
-    return None
 
 
 try:
@@ -290,17 +236,6 @@ def calculate_img_thread_reply_counts(thread: dict[str, Any]) -> dict[str, int]:
                     reply_counts[r_num] = cnt
 
     return reply_counts
-
-
-def _format_img_thread_post_header(post: dict[str, Any]) -> str:
-    header = "OP" if bool(post.get("is_op")) else "(番号不明)"
-    number = int(post.get("number") or 0)
-    if number > 0:
-        header = f">>{number}"
-    post_no = _normalize_img_post_no(post.get("post_no"))
-    if post_no:
-        header += f" No.{post_no}"
-    return header
 
 
 def format_img_thread_summary(
@@ -504,11 +439,13 @@ def build_img_thread_post_prompt(
 
     if is_active_thread:
         blocks.extend([
-            "- 【進行中スレッドの引用必須・返信先選択ルール】このスレッドは既に10レス以上進行しています。OP単体への引用なしレス（単独投稿）は厳禁です。必ず【直近で返信がついている注目の会話レス】から返信対象のレス番号（例: No.1484102916）を選び、quote_post_numbers に必ず1件入れてください。[独立発言・返信非推奨] のレスや空配列 [] の指定は厳禁です。",
+            "- 【進行中スレッドの引用あり／引用なし使い分けルール】このスレッドは既に10レス以上進行しています。ふたばの通常住人のように、場面に応じて「引用なしの普通レス（quote_post_numbers: []）」と「特定レスへの引用返信（quote_post_numbers: [\"No.xxxx\"]）」を自然に使い分けてください。",
+            "  - 引用なし（quote_post_numbers: []）を選ぶ場面: スレッドの今の主流トピックや直近の空気感全体に乗って感想・ボケ・ツッコミを普通に書くとき、または一番最後の最新レスの直後にそのまま乗るとき（※ただしOPだけを見て今のスレの流れを無視したズレた発言は厳禁。必ず直近レスや現在の主流話題に沿うこと）。",
+            "  - 引用あり（quote_post_numbers: [\"No.xxxx\"]）を選ぶ場面: 2レス以上前の特定レスや【直近で返信がついている注目の会話レス】に対して明確にツッコミ・補足・同意を返すとき、または複数話題が並行していて誰への反応か示さないと伝わらないとき。引用する場合は【返信あり】レスを優先し、[独立発言・返信非推奨] のレスへの勝手な引用は厳禁です。",
         ])
     else:
         blocks.extend([
-            "- スレッド序盤（10レス未満）でOP全体への感想を述べる場合に限り、quote_post_numbers を空配列 [] にしてよい。",
+            "- スレッド序盤（10レス未満）では、OP全体や今の流れへの感想を述べる場合は quote_post_numbers を空配列 [] の普通レスにし、特定レスへ返したい場合のみ引用指定してよい。",
         ])
 
     blocks.extend([
@@ -706,7 +643,7 @@ def build_img_thread_post_system_prompt(persona: str = "") -> str:
         "【返信前の主題把握と思考ステップ】\n"
         "1. Step A（文脈把握）: OP・序盤文脈・最新レス・文脈メモを突き合わせ、このスレが何の作品・テーマについてどういうノリで語っているかを最初に把握してください（引用時は前後レスの反応も確認）。スレッド文脈メモ（事前調査メモ）にスレ本編の流れと無関係な検索結果ノイズが混ざっている場合は完全に破棄し、『調べてみたけど定義が確認できなかった』等の検索報告・辞書解説をせず自然に反応してください。\n"
         "2. Step B（カウンター方針）: 表層語を拾って『私も〜派』と主語を自分に置き換える自己投影ミラーリング（主語すり替えエコー）は厳禁。自分の習慣語りにすり替えず、相手がなぜその行動をとっているのか（背景・ギャップ）と前後レスの流れを踏まえ相手の状況に反応してください。修辞的疑問（皮肉・大喜利フリ）を振ってきた場合、『本人じゃないから分からない』『何言ってるか分からない』と字義通りに受け取ってメタ逃げマジレスすることは厳禁です。その人物になりきり傲慢な本音を一言で言い放つ（代弁ボケ）か、スレ内のミーム・定型句（『黙れ〇〇！』等）をぶつけて突き放すことで大喜利として返してください（切れ味・オチを最優先し、ペルソナ語尾を外して構いません）。\n"
-        "3. Step C（サニタイズ）: 冒頭オウム返しや文脈にない表情・情景の知ったかぶり捏造（ドヤ顔等）は厳禁です。既出の回答・ツッコミの語尾変え言い換えや、複数の他人のレスを繋ぎ合わせて自分の発言のように出力するコピペ・キメラ合成は【絶対厳禁】です（既出の回答・ツッコミは使用禁止とし、必ず別の視点や理由からリアクションしてください）。返信対象のレス番号を quote_post_numbers に指定し、その1件のレスに焦点を当てた comment を作成してください（無関係な複数レスの話題を1つの返信に混ぜるキメラ返信は禁止ですが、周囲の直近レスやスレ全体で流行している『ツッコミのノリ・風刺ミーム・定型句』を参考にして、ターゲットの1レスに対するボケやツッコミに活用することは推奨します）。\n\n"
+        "3. Step C（サニタイズ）: 冒頭オウム返しや文脈にない表情・情景の知ったかぶり捏造（ドヤ顔等）は厳禁です。既出の回答・ツッコミの語尾変え言い換えや、複数の他人のレスを繋ぎ合わせて自分の発言のように出力するコピペ・キメラ合成は【絶対厳禁】です（既出の回答・ツッコミは使用禁止とし、必ず別の視点や理由からリアクションしてください）。特定の過去レスへ返信する場合はそのレス番号を quote_post_numbers に1件指定して焦点を当て、スレッドの今の流れ全体や最新レス直下へ普通にレスする場合は quote_post_numbers を空配列 [] にして自然な comment を作成してください（無関係な複数レスの話題を1つの返信に混ぜるキメラ返信は禁止ですが、周囲の直近レスやスレ全体で流行している『ツッコミのノリ・風刺ミーム・定型句』を参考にして、ターゲットの1レスに対するボケやツッコミに活用することは推奨します）。\n\n"
         f"{GROUNDING_RULE_CHARACTER_AND_MEME}"
         f"{GROUNDING_RULE_COMMUNITY_AND_INFRA}"
         "他作品の劇中セリフ引用や定型ネタに釣られて作中キャラになりきったり『先生』等の当事者呼称で告白・ロールプレイすることは厳禁です（※ただし修辞的疑問・大喜利フリへの傲慢な代弁ボケを除く）。\n"
@@ -720,7 +657,7 @@ def build_img_thread_post_system_prompt(persona: str = "") -> str:
         "【引用（quote_post_numbers）と本文（comment）の分離ルール】\n"
         "- アンカー（`>>No.`）はシステム側が自動付与するため、`comment` には番号引用（`>>123`等）や `>対象レスの文章` のような引用行（`>` で始まる行）を絶対に書かないでください。\n"
         "- `comment` にはあなた自身の言葉（リアクションや感想）のみを出力してください。\n"
-        "- 返信対象レスは `quote_post_numbers` に `No.` を指定（対象固定済みなら空配列 `[]`）。\n\n"
+        "- 特定レスへ引用返信するときは `quote_post_numbers` に `No.` を1件指定し、スレッドの流れへの普通レスや対象固定済み時は空配列 `[]` にする。\n\n"
         "文末の『…！』の連発は避け、1レスにつき最大1回までにしてください。"
     )
     if persona_text:
@@ -860,9 +797,13 @@ if not TYPE_CHECKING:
     from front.hutaba.utils import (  # noqa: E402
         _extract_img_post_body_lines,
         _extract_img_quote_line_items,
+        _extract_img_quote_lines,
+        _find_img_thread_post,
         _find_img_thread_post_cutoff_index,
+        _format_img_thread_post_header,
         _iter_img_thread_posts,
         _normalize_img_post_no,
+        _normalize_img_reply_no,
         find_img_thread_quoted_posts,
     )
 

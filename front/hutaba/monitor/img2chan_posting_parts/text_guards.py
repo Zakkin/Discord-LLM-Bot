@@ -46,6 +46,78 @@ _SELF_PROJECTION_SYMPATHY_RE = re.compile(
     r"分からなくて困った|わからなくて困った|経験(?:が)?あるんですよ|同じこと思った)",
     re.IGNORECASE,
 )
+_SELF_PROJECTION_SYMPATHY_TAIL_PATTERN = (
+    r"も[^\n。！？!?]{0,35}?"
+    r"(?:困ったこと(?:が)?ある|探してて困った|悩んだこと(?:が)?ある|途方に暮れた|"
+    r"分からなくて困った|わからなくて困った|経験(?:が)?あるんですよ|同じこと思った)"
+)
+_HUTABA_META_ALIENATION_CORE_TERMS: tuple[str, ...] = (
+    "置いてけぼり",
+    "おいてけぼり",
+    "置いていかれ",
+    "置いて行かれ",
+    "おいていかれ",
+    "蚊帳の外",
+    "仲間外れ",
+    "仲間はずれ",
+    "ハブられ",
+    "はぶられ",
+    "話についていけ",
+    "会話についていけ",
+    "話題についていけ",
+)
+_HUTABA_META_ALIENATION_RE = re.compile(
+    r"(?:置いてけぼり|おいてけぼり|置いていかれ|置いて行かれ|おいていかれ|"
+    r"蚊帳の外|仲間外れ|仲間はずれ|ハブられ|はぶられ|"
+    r"(?:話|会話|話題)についていけ(?:ない|ません|なくな))",
+    re.IGNORECASE,
+)
+
+
+def _resolve_dynamic_first_persons() -> tuple[str, ...]:
+    """設定値 BOT_FIRST_PERSON から動的ペルソナ一人称（最大16文字）を解決する。"""
+    raw = str(cfg("BOT_FIRST_PERSON", "") or "").strip()
+    if raw and len(raw) <= 16:
+        return (raw,)
+    return ()
+
+
+def _matches_self_projection_sympathy(text: str) -> bool:
+    """普遍的一人称および設定 BOT_FIRST_PERSON を用いた自己投影共感ミラーリングに一致するか判定する。"""
+    raw = str(text or "")
+    if not raw:
+        return False
+    if _SELF_PROJECTION_SYMPATHY_RE.search(raw):
+        return True
+    dynamic_fps = _resolve_dynamic_first_persons()
+    if not dynamic_fps:
+        return False
+    fp_alt = "|".join(re.escape(fp) for fp in dynamic_fps)
+    return bool(re.search(rf"(?:{fp_alt}){_SELF_PROJECTION_SYMPATHY_TAIL_PATTERN}", raw, re.IGNORECASE))
+
+
+def _has_hutaba_meta_alienation(
+    comment_text: str,
+    *,
+    target_text: str = "",
+    op_text: str = "",
+) -> bool:
+    """「置いてけぼり」「置いていかれる」等のメタ疎外感逃避を検知する（対象レス・OP自体の話題語なら免除）。"""
+    body = _extract_hutaba_non_quote_body(comment_text)
+    if not body:
+        return False
+    m = _HUTABA_META_ALIENATION_RE.search(body)
+    if not m:
+        return False
+    anchor = f"{target_text or ''}\n{op_text or ''}"
+    matched_phrase = m.group(0)
+    # 対象レスやスレ本文自体がその語を話題にしている場合は誤検知防止のため免除
+    if anchor and (
+        matched_phrase in anchor
+        or any(term in body and term in anchor for term in _HUTABA_META_ALIENATION_CORE_TERMS)
+    ):
+        return False
+    return True
 # ※ "RSS" 単体は質問文トピック名詞であり「RSSはやめてる所多いですよね」等の相槌行に現れるため、解決策アクション語から除外
 _SOLUTION_HINT_MARKER_RE = re.compile(
     r"(?:クロール|スクレイピング|チェック|確認|探すと|探ったら|残って|放置|ツール|スクリプト|拡張機能|通知|差分|巡回|代替|使うと|すれば|しか無い|しかない)",
@@ -312,6 +384,14 @@ def _normalize_for_sibling_plagiarism_check(text: Any) -> str:
         "",
         s,
     )
+    dynamic_fps = _resolve_dynamic_first_persons()
+    if dynamic_fps:
+        fp_alt = "|".join(re.escape(unicodedata.normalize("NFKC", fp).lower()) for fp in dynamic_fps)
+        s = re.sub(
+            rf"(?:^|(?<=[\s、。！？!?…・]))(?:{fp_alt})(?:は|も|が|の|だけ|的に|と)?",
+            "",
+            s,
+        )
     s = re.sub(
         r"(?:です(?:ね|よ|よね|か)?|ます(?:ね|よ|よね|か)?|だ(?:ね|よ|な|よね|なぁ|なあ)|"
         r"ですよ(?:ね)?|ますよ(?:ね)?|かも(?:しれません|しれない|ですね|です)?|"
@@ -366,11 +446,18 @@ def find_chimera_sentences(
     target_text: str,
     op_text: str,
     sibling_replies: list[dict[str, Any]],
+    plain_post: bool = False,
 ) -> list[dict[str, Any]]:
-    """対象レス・OPに無い固有語を、単一の兄弟レスから2語以上借りて構成された文を検出する。
+    """対象レス・OPに無い固有語を、兄弟レスから2語以上借りて構成されたキメラ文を検出する。
 
     戻り値は [{"sentence": str, "matched_post_no": int, "shared_terms": list[str]}]。
-    対象レス・OPに固有語が1つでも含まれる文は「対象に錨打ちされている」として対象外。
+    - 引用返信時（plain_post=False または target_text あり）:
+      対象レス・OPに固有語が1つでも含まれる文は「対象に錨打ちされている」として対象外。
+      それ以外の文が単一の兄弟レスから2語以上借りていれば検出する。
+    - 引用なし普通レス時（plain_post=True かつ target_text が空）:
+      スレッド直近レス1件の話題語（例: 寺院＋機械）へ反応する普通レスは正当な参加であり除外。
+      異なる2件以上の兄弟レスから、互いに重ならない固有語群（各2語以上）を寄せ集めた
+      複数レス合成キメラのみを検出する。
     """
     cleaned = _extract_hutaba_non_quote_body(comment_text)
     if not cleaned:
@@ -382,28 +469,52 @@ def find_chimera_sentences(
         if s.strip()
     ]
     hits: list[dict[str, Any]] = []
+    hit_sibling_keys: list[tuple[int, int]] = []
     for sentence in sentences:
         sentence_terms = _extract_chimera_content_terms(sentence)
         if len(sentence_terms) < 2:
             continue
         if any(term in anchor_text for term in sentence_terms):
             continue
-        for rep in sibling_replies:
+        for rep_idx, rep in enumerate(sibling_replies):
             if not isinstance(rep, dict):
                 continue
-            rep_body = str(rep.get("body") or rep.get("text") or "")
-            if not rep_body:
+            raw_rep_body = str(rep.get("body") or rep.get("text") or "")
+            if not raw_rep_body:
                 continue
+            rep_body = _extract_hutaba_non_quote_body(raw_rep_body) or raw_rep_body
             shared = [t for t in sentence_terms if t in rep_body]
             if len(shared) >= 2:
+                matched_no = _parse_hutaba_post_no_int(rep)
                 hits.append(
                     {
                         "sentence": sentence,
-                        "matched_post_no": _parse_hutaba_post_no_int(rep),
+                        "matched_post_no": matched_no,
                         "shared_terms": shared,
                     }
                 )
+                hit_sibling_keys.append((matched_no, rep_idx if matched_no == 0 else 0))
                 break
+
+    if plain_post and not str(target_text or "").strip():
+        if len(hits) < 2:
+            return []
+        # 異なる兄弟レス間で、共通語が重ならない（別話題の）2組以上が混在する場合のみキメラとみなす
+        has_cross_topic_pair = False
+        for i in range(len(hits)):
+            terms_i = set(hits[i]["shared_terms"])
+            for j in range(i + 1, len(hits)):
+                if hit_sibling_keys[i] == hit_sibling_keys[j]:
+                    continue
+                terms_j = set(hits[j]["shared_terms"])
+                if not (terms_i & terms_j):
+                    has_cross_topic_pair = True
+                    break
+            if has_cross_topic_pair:
+                break
+        if not has_cross_topic_pair:
+            return []
+
     return hits
 
 

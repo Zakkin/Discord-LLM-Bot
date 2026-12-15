@@ -1947,13 +1947,6 @@ def _browser_search_url_template() -> str:
     return _DEFAULT_SEARCH_URL_TEMPLATE
 
 
-def _x_search_url_template(*, live: bool = True) -> str:
-    template = cfg("WEB_RESEARCH_X_SEARCH_URL_TEMPLATE", "")
-    if template:
-        return str(template).strip()
-    return _DEFAULT_X_SEARCH_URL_TEMPLATE if live else _DEFAULT_X_SEARCH_TOP_URL_TEMPLATE
-
-
 def _web_research_recency_prefer_x_search() -> bool:
     return cfg_bool("WEB_RESEARCH_RECENCY_PREFER_X_SEARCH", True)
 

@@ -24,6 +24,14 @@ from front.hutaba.monitor.img2chan_posting_parts.deps import (
     looks_like_abnormal_assistant_reply,
     truncate_text,
 )
+from front.hutaba.monitor.img2chan_posting_parts.grounding import (
+    _find_hutaba_consultation_target_reply,
+)
+from front.hutaba.monitor.img2chan_posting_parts.quote_mode import (
+    is_preassignable_consultation_post,
+    resolve_hutaba_quote_mode,
+    should_preassign_hot_target,
+)
 from front.hutaba.monitor.img2chan_posting_parts.terms_and_media import (
     _has_hutaba_unsupported_media,
 )
@@ -292,8 +300,57 @@ class _Img2chanExecutionMixin(_Img2chanPostingBase):
         replies_list = list(thread.get("replies") or [])
         total_replies = int(thread.get("total_reply_count") or len(replies_list))
         is_active_thread = total_replies >= 10 or len(replies_list) >= 10
+        quote_mode = resolve_hutaba_quote_mode()
 
-        if effective_target_reply is None and is_active_thread:
+        if effective_target_reply is None and is_active_thread and quote_mode != "always_quote":
+            find_consult = getattr(self, "_find_hutaba_consultation_target_reply", None)
+            if not callable(find_consult):
+                find_consult = _find_hutaba_consultation_target_reply
+            own_texts_existing = (
+                set((thread_state.get("own_post_texts") or {}).values())
+                if isinstance(thread_state, dict)
+                else set()
+            )
+            consult_post: dict[str, Any] | None = None
+            try:
+                consult_post = find_consult(
+                    replies_list,
+                    own_nos=set(own_nos_existing),
+                    own_texts=own_texts_existing,
+                )
+            except TypeError:
+                try:
+                    consult_post = find_consult(replies_list)
+                except Exception:
+                    consult_post = None
+            except Exception:
+                consult_post = None
+
+            if (
+                isinstance(consult_post, dict)
+                and is_preassignable_consultation_post(thread, consult_post)
+                and not _has_hutaba_unsupported_media(
+                    str(consult_post.get("text") or consult_post.get("body") or "")
+                )
+                and should_preassign_hot_target(
+                    is_active_thread=is_active_thread,
+                    has_consultation_target=True,
+                    quote_mode=quote_mode,
+                )
+            ):
+                effective_target_reply = consult_post
+                log.info(
+                    "[hutaba] [QUOTE_MODE] mode=%s preassigned consultation target post_no=%s url=%s",
+                    quote_mode,
+                    consult_post.get("post_no"),
+                    url,
+                )
+
+        if effective_target_reply is None and should_preassign_hot_target(
+            is_active_thread=is_active_thread,
+            has_consultation_target=False,
+            quote_mode=quote_mode,
+        ):
             counter_fn = getattr(helper, "calculate_img_thread_reply_counts", None)
             reply_counts = counter_fn(thread) if callable(counter_fn) else {}
             best_hot_post: dict[str, Any] | None = None
@@ -334,6 +391,12 @@ class _Img2chanExecutionMixin(_Img2chanPostingBase):
                     best_cnt,
                     url,
                 )
+        elif effective_target_reply is None and is_active_thread:
+            log.info(
+                "[hutaba] [QUOTE_MODE] mode=%s skipping hot-target preassign for adaptive plain/quoted choice url=%s",
+                quote_mode,
+                url,
+            )
 
         try:
             comment, quote_post_numbers, quote_reply_numbers = await self._generate_hutaba_reply(

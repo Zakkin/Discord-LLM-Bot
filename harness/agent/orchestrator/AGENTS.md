@@ -122,6 +122,17 @@
     - 通常反省・深い反省の system プロンプトには、orchestrator 側のラップ（`reflection_backoff.py` の `apply_json_only_suffix`）で「JSON のみ出力＋最小出力例」のサフィックスを末尾付加すること。`memory_manager` 側のプロンプト定数は編集しない。無効化は `REFLECTION_JSON_ONLY_SUFFIX_ENABLED`（既定 True）。
     - 通常反省のターゲットループは、材料（`memory_lines`）の fingerprint が前回失敗時と同一の対象について、LLM を呼ばずにスキップすること（`ReflectionFailureTracker`、状態はメモリ上のみ・再起動で消去）。成功したら該当キーの記録を消去し、材料が変われば再試行する。無効化は `REFLECTION_FAILURE_BACKOFF_ENABLED`（既定 True）で、その場合は従来動作と完全一致すること。深い反省はバックオフ対象外（サフィックスのみ）。
     - バックオフによるスキップ時は INFO ログ `[REFLECTION_BACKOFF] skip unchanged failed target: ...` を必ず出すこと（サイレントドロップ防止）。
+22. **ISO 日時（created_at）解釈の lib/date_utils 統一（§190）**:
+    - `lesson_extraction.py` および `output_evaluation.py` で ISO 形式の `created_at` を Unix タイムスタンプへ解釈する処理は、`lib.date_utils.parse_iso_timestamp` を `as _parse_created_at` でインポートして共有すること。各モジュールにローカルの `def _parse_created_at` を再実装してはならない。
+    - 空値・不正文字列は `0.0`、`Z`/`z` 終端は `+00:00`、naive 日時は UTC 扱いとする既存仕様は `lib.date_utils.parse_iso_timestamp` 側の契約に委ね、本サブプロジェクトから `lib/date_utils.py` を編集しないこと。
+23. **proactive.py の proactive_parts への段階分割と _safe_await 共有化（§205）**:
+    - `proactive.py` から `mock.patch` 非依存のヘルパー16関数・関連定数を `proactive_parts/helpers.py` へ、`mock.patch` 非依存のメソッド17件を `proactive_parts/prompts_mixin.py`（`_ProactivePartsMixin`）へ切り出し、`proactive.py` 側で全公開名・定数を再エクスポートしつつ `class AgentProactiveMixin(_ProactivePartsMixin):` として合成すること（利用側・互換シム `ollama_chat_helpers.py`・既存テスト無変更）。
+    - テストが `harness.agent.orchestrator.proactive.<attr>` を patch する属性（`cfg`, `cfg_bool`, `cfg_float`, `cfg_int`, `cfg_primary_channel_id`, `choose_spontaneous_source`, `fetch_recent_x_timeline_items`, `find_discussed_topic_match`, `is_in_quiet_window`, `select_best_proactive_candidate`, `time.time`, `random.choices`）を参照する関数・メソッド（`_record_proactive_attempt_failure`, `_reset_proactive_failure_backoff` 等）は必ず `proactive.py` 本体に残留させること。
+    - 循環参照防止のため、`proactive_parts/*` から `orchestrator.proactive` を import してはならない（ロガーは `logging.getLogger(__name__)` を使用）。
+    - `reflection.py` の重複 `_safe_await` は `proactive_parts/helpers.py` の `_safe_await` をインポートして共有し、`reflection.py` 側にローカル定義を再実装しないこと。
+24. **lesson_extraction / output_evaluation 共通活動検索・middle モデル解決の集約（§206）**:
+    - `lesson_extraction.py` および `output_evaluation.py` で共通する `bot_activities` 検索処理と middle 系モデル解決処理は、`_activity_helpers.py`（`search_bot_activities_safe`, `resolve_middle_model`）へ集約し、両モジュールへローカルの `async def _search` を再実装しないこと。
+    - 両モジュールは `search_bot_activities_safe as _search` としてインポートし、`resolve_lesson_model` / `resolve_output_eval_model` は各モジュール側の `cfg` パッチ互換を維持するため `resolve_middle_model(cfg)` へ委譲すること（`__all__` および §140 の廃止モデル既定値禁止を維持）。
 
 ---
 
@@ -134,3 +145,10 @@
   # 型検査
   PYTHONPATH=mock_libs:. mypy --config-file mypy.ini harness/agent/orchestrator
   ```
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、5段階推論ループ（`engine.py`）・自発発話（`proactive.py`）・内省（`reflection.py`）・背景評価（`output_evaluation.py`）・レッスン抽出（`lesson_extraction.py`）・モノローグ等 LLM 応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイントのみとし、**Discord・ふたば（`*.2chan.net`）・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**（DB 検証時は一時 SQLite または `:memory:` を使用）。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。

@@ -52,7 +52,11 @@ harness/agent/
 │   │
 │   ├── store.py                   # 全Storage Mixinを統合した MemoryStore ファサード
 │   │
-│   ├── extractor.py               # 記憶抽出（extract_and_store_memory）& ハルシネーション多重防御
+│   ├── extractor.py               # 記憶抽出本体（extract_and_store_memory / 受動抽出）& extractor_parts 再エクスポート
+│   ├── extractor_parts/           # 記憶抽出フィルタ・行為者帰属・出所分類の分割サブモジュール群（§204）
+│   │   ├── __init__.py            # 共有ロガー（EXTRACTOR_LOG）定義
+│   │   ├── filters.py             # テキスト正規化・ノイズ/下ネタ/ハルシネーション/重複/未知語/Bot単独主張フィルタ（19関数）
+│   │   └── actor_and_provenance.py # 行為者帰属裏付け検査（§78）・記憶出所（provenance）分類（13関数）
 │   ├── retriever.py               # 記憶想起（retrieve_memories_for_prompt）& トピック隔離
 │   ├── summarizer.py              # 習慣プロファイル・ユーザー関心事・チャンネル要約更新
 │   ├── reflection.py              # 内省プロンプト生成 & 信念バリデーション
@@ -120,3 +124,6 @@ harness/agent/
       - `harness_overlays`: persona ごとのオーバーレイ版管理（連番 `version`、`candidate`/`canary`/`active`/`rolled_back`/`rejected`/`superseded` の原子的切替、`canary` 優先取得、メトリクスのトップレベルパッチ更新）。
       - `harness_experiences`: 帰属分析付き経験ライブラリ（`helped`/`hurt`/`no_effect`/`confounded`、`high`/`medium`/`low`、`domain`/`verdicts` フィルタ検索）。
       - `harness_replay_cases`: Probe 用の軽量リプレイ入力スナップショット（`negative`/`positive`、`user_text`/`bot_reply` 最大 500 字・`context_lines` 末尾 8 行各 240 字の切り詰め保護、保持日数超過パージ）。
+19. **記憶抽出モジュールの `extractor_parts/` 段階分割（§204）**:
+    - `extractor.py` の巨大化を抑止するため、正規化・ハルシネーション/ノイズ/下ネタ/近似重複/未知語/Bot単独主張フィルタ（19関数）を `extractor_parts/filters.py` に、行為者帰属裏付け検査（§78）と記憶出所（provenance）分類（13関数）を `extractor_parts/actor_and_provenance.py` に分割。
+    - 依存方向は `filters.py` ← `actor_and_provenance.py` ← `extractor.py` の一方向に限定し、`extractor.py` は全42関数および定数を再エクスポートして既存利用側との完全な後方互換性を維持。

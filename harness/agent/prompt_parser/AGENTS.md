@@ -7,7 +7,7 @@
 ## 🎯 担当範囲と責務
 1. **フェーズ1（Context構築）**:
    - システムプロンプトの読み込みと動的構築（ペルソナ、ルール、日時コンテキスト、掲示板向けプロンプト `board_prompts.py`）。
-   - 掲示板（ふたば☆ちゃんねる）スレッド内被返信関係の集計（`calculate_img_thread_reply_counts`）、要約整形（`format_img_thread_summary`）、本文引用逆引きによる親子関係ラベル化（`[>>XX への返信]` / `[スレッド全体への独立発言]`）、孤立発言への返信非推奨ラベル（`[独立発言・返信非推奨]`）付与、マクロ話題遷移要約（`macro_topic_summary`）の注入、進行中スレッドにおける注目の会話レス限定引用・空配列厳禁プロンプト設計（`build_img_thread_post_prompt`）、修辞的疑問（〇〇はどう思う？）への傲慢な代弁ボケ・スレ内定型句投下の許可、大喜利時のペルソナスイッチング（語尾減衰）、キメラ返信禁止ルールの明確化（周囲のミーム・ノリの横展開許可）、JSONの `comment` フィールドへの非アンカー引用行（`>本文`）混入防止ルール、直前レス暗黙文脈（`_is_implicit_context`）フォールバック保持（`build_img_thread_reply_context_chain`）、システムプロンプトの3段階推論（Step A/B/C）とJSONキー順序（`thought` 先行出力）誘導、および重複ルール整理による推論高速化。
+   - 掲示板（ふたば☆ちゃんねる）スレッド内被返信関係の集計（`calculate_img_thread_reply_counts`）、要約整形（`format_img_thread_summary`）、本文引用逆引きによる親子関係ラベル化（`[>>XX への返信]` / `[スレッド全体への独立発言]`）、孤立発言への返信非推奨ラベル（`[独立発言・返信非推奨]`）付与、マクロ話題遷移要約（`macro_topic_summary`）の注入、進行中スレッドにおける引用あり／引用なし使い分けルール（孤立レス引用厳禁・OPズレ発言厳禁は維持）プロンプト設計（`build_img_thread_post_prompt` / `build_img_thread_post_system_prompt`）、修辞的疑問（〇〇はどう思う？）への傲慢な代弁ボケ・スレ内定型句投下の許可、大喜利時のペルソナスイッチング（語尾減衰）、キメラ返信禁止ルールの明確化（周囲のミーム・ノリの横展開許可）、JSONの `comment` フィールドへの非アンカー引用行（`>本文`）混入防止ルール、直前レス暗黙文脈（`_is_implicit_context`）フォールバック保持（`build_img_thread_reply_context_chain`）、システムプロンプトの3段階推論（Step A/B/C）とJSONキー順序（`thought` 先行出力）誘導、および重複ルール整理による推論高速化。
    - ふたば掲示板における `img.2chan.net` / `may.2chan.net` 動的ドメイン解決（`_resolve_hutaba_board_domain`）およびスレッド書き込み後のLLM感情・理由作文プロンプト（`HUTABA_POST_EMOTION_SCHEMA`, `build_hutaba_post_emotion_system_prompt`, `build_hutaba_post_emotion_prompt`）。
    - 短期記憶（直近会話履歴・返信ツリー）および長期記憶（RAG検索結果）のコンテキスト統合。
    - メタ操作判定（自立質問判定 `is_standalone_reply_question`）および意図事前分析（`_analyze_pre_reply_context` による `intent_info` への外部調査判定 `research_decision: {should_research, mode, search_query}` および訂正検出 `user_correction: {is_correction, retracted_claim, corrected_fact}` の同梱、否定済み主張レジストリへの即時登録、BAN-115/137/141/168 多重防御ガード）。
@@ -151,9 +151,9 @@
     - Discordおよび掲示板において、特定のキャラクター名（例: 「グズマ」等）、作品名、ネットスラング・ミームが登場した場合、表層的な字面や知ったかぶりの捏造で誤魔化したり、不知・シラ切り（BAN-148）や怯え逃避（BAN-127）を起こすことを固く禁止すること。
     - 事前分析（`build_pre_reply_analyzer_system_prompt`）において、キャラクター・作品・スラングへの言及を文字通りの異常事態や攻撃と誤読せず、その属性や界隈（ふたば等）でのお約束（ネタ・愛され要素・ギャップなど）を踏まえた文脈（`topic_origin`）として捉えること。
     - 返信プロンプト（`build_chat_reply_system_prompt`, `USER_REPLY_BASE_PARTS`, `board_prompts.py`）において、キャラクター性・定番セリフ・口調パロディ、またはそのキャラが現在の話題・状況に巻き込まれた際のギャップ（オチ）に焦点を当てて等身大にリアクションやツッコミを返す解釈一致ルールを徹底すること。
-29. **Discord・ふたばプロンプトの重複削減（推論高速化）・進行中スレ引用必須化・他作品セリフなりきり混線防止**:
+29. **Discord・ふたばプロンプトの重複削減（推論高速化）・進行中スレ引用あり／引用なし使い分け・他作品セリフなりきり混線防止**:
     - `board_prompts.py` の `build_img_thread_post_prompt` / `build_img_thread_followup_post_prompt` において、システムプロンプトに含まれる `GROUNDING_RULE_CHARACTER_AND_MEME` / `GROUNDING_RULE_COMMUNITY_AND_INFRA` の全文重複を簡潔化し、入力トークン数の肥大化（prompt_eval遅延）を解消すること。
-    - 10レス以上進行しているスレッドでは「OP単体への引用なしレスは禁止し、必ず直近10レスの中から共感・相槌・ツッコミしやすい具体的なレスを1つ選んで `quote_post_numbers`（または `quote_reply_numbers`）に指定すること（空配列禁止）」を明記すること。
+    - 10レス以上進行しているスレッドでは「引用なしの普通レス（`quote_post_numbers: []`）」と「特定レスへの引用返信（`quote_post_numbers: ["No.xxxx"]`）」を場面に応じて自然に使い分けるルールを明記し、OPだけを見て今のスレの流れを無視したズレた発言および `[独立発言・返信非推奨]` レスへの勝手な引用を厳禁とすること（Ban #179 改訂）。
     - OPやレス内の「私は先生のことを〜」「〜きらーい」等の他作品の劇中セリフ引用や定型ネタに釣られて、自分が作中キャラになりきったり「先生」等の当事者呼称で告白・ロールプレイすることを厳禁とし、いちプレイヤー・住人目線で等身大に返すガード（`board_prompts.py`, `system_prompts.py` の `build_chat_reply_system_prompt`, `USER_REPLY_BASE_PARTS`, `build_break_prompt_parts`, `build_user_prompt_extra_rule_parts`）を配備すること。
     - `system_prompts.py` において、`build_user_prompt_extra_rule_parts` の重複長文（「表現の尊重」「大仰ボケ」「架空設定」等）をテストキーワードを保持しつつ整理・圧縮すること。
 30. **文脈継続判定のタイムアウト耐性強化・逆質問FOLLOW化・ThreadTrackerの300秒結合と助詞巻き込み防止・ふたば序盤文脈保持**:
@@ -163,12 +163,12 @@
     - `thread_tracker.py` の `record_message` において、直近スレッドへの結合ウィンドウを300.0秒（5分）に拡大し、60秒超の自然な掛け合いが別スレッドへ分断されるのを防ぐこと。
     - `system_prompts.py` および `builder.py` の `build_break_prompt_parts` / `build_memory_break_prompt` において、`topic_origin` が特定されている場合は「直前の会話を踏まえたツッコミ・関連発言」および「【文脈引き継ぎ方針】」を出力し、逆指示（「新しい話題の処理方針」）を排除すること。また `_build_user_prompt` において `topic_origin` と重複する `parallel_threads` を除外すること。
     - `board_prompts.py` の `build_img_thread_post_prompt` / `build_img_thread_followup_post_prompt` において、`early_context_lines`（スレッド序盤〜中盤の前提文脈）の注入に対応し、話題変化を踏まえたレス作成を支援すること。
-31. **ふたば投稿プロンプトの1レス単一引用強制・キメラ返信防止・AI話題誤封殺解消・部分引用追跡改善**:
+31. **ふたば投稿プロンプトの引用あり／引用なし使い分け・キメラ返信防止・AI話題誤封殺解消・部分引用追跡改善**:
     - `board_prompts.py` の `find_img_thread_quoted_posts` において、行全体の完全一致判定に加え4文字以上の引用行の部分文字列一致（`q_line in line` または `line in q_line`）に対応し、長文レスの一部分切り取り引用でも元レスの流れ（引用元の流れ）を正確に特定・抽出すること。
     - `build_img_thread_post_prompt` / `build_img_thread_followup_post_prompt` / `build_img_thread_post_system_prompt` において、AI・bot・LLM禁止条件を「自分自身がDiscordのAI・bot・LLMである素性や依頼者・設定ファイルへの言及禁止」に精緻化し、スレッド自体のテーマがAI（Muse/ココア等）の場合はいち掲示板住人・利用者目線で自然に言及することを許容すること。
     - 直近レス内の異なる話題を1つの返信に合成するキメラ返信を厳禁とし、返信対象の1レスのみを選んでその文脈とスレッド全体のテーマに沿って返すこと（チャットスタンプを物理的な部屋に貼るシールと誤認するような用語混同の防止）。
     - 文末の『…！』は1レスにつき最大1回までとし、全文末での連発を防止すること。
-    - 進行中スレッド（10レス以上）において「直近10レスの中から具体的な1レスを選んでその番号を `quote_post_numbers` に1件指定してから、そのレスだけに対する返答を書く」手順をプロンプト・システムプロンプト双方で明記し、空配列禁止の指示と整合させること。
+    - 進行中スレッド（10レス以上）において、特定の過去レスへ返信する場合はその1件のレス番号を `quote_post_numbers` に指定して焦点を当て、スレッドの今の流れ全体や最新レス直下へ普通にレスする場合は `quote_post_numbers` を空配列 `[]` にして自然な `comment` を作成する手順を、ユーザープロンプト・システムプロンプト双方で矛盾なく整合させること。
 32. **会話・スレッド全体の主題把握強化と知ったかぶり情景捏造（ドヤ顔等）・冒頭オウム返し防止（Discord・ふたば共通）**:
     - `system_prompts.py` の `GROUNDING_RULE_CHARACTER_AND_MEME` において、最新発言単体だけでなく会話履歴・スレッド文脈全体から「今どの作品・界隈・テーマの話をしているか」を最初に把握し、相手がキャラ台詞パロディ（`〇〇「...」`）やネットミームを言った際は前後の文脈（過労・苦労・ブラックジョーク・ツッコミ等）から温度感を読み取ること。文頭オウム返し（`〇〇産みそうって…！`）や、文面にない表情・態度・情景の知ったかぶり捏造（`あのドヤ顔で言われたら〜`、`得意げな顔で〜` 等）を絶対に行わないこと。
     - `system_prompts.py` の `build_reply_research_decider_system_prompt` において、最新発言の固有名詞や台詞パロディ単独では文脈特定が困難な場合に直近会話の共起固有名詞（作品名・別キャラ名等）を組み合わせて `search_query` を立案する指示を追加し、`build_reply_research_decider_prompt` に `context_named_terms`（直近会話の共起固有名詞候補）を明示出力すること。
@@ -189,10 +189,10 @@
 35. **時間経過による履歴切断（`min_keep` 時間切れトラップ解消）および複数人会話指示の適正化（キメラ返信厳禁・イエスマン化防止）**:
     - `history_helpers.py` の `_recent_turns_from_cache` および `fetch_recent_context_turns` において、`max_age_sec` が有効な場合、`_is_recent_enough` が `False` のメッセージは取得件数が `min_keep` 未満であっても無条件救済せず除外すること（`max_age_sec` が未指定 / None の場合のみ `min_keep` 件数を保証）。
     - `builder.py` の `【複数人会話の文脈指示】` において、他者の発言・ボケ・主張を本人の意見や一般論として混ぜ合わせる【キメラ返信】を厳禁とし、返答の軸を最新の『対象メッセージ』に置いて数分前の発言回収や話題合成を禁止すること。また冗談・逆張り・極論への過度な共感（イエスマン化）を避け、軽いツッコミやリアクションで自然に返すルールを徹底すること。
-36. **ふたばスレッド要約・被返信集計（全キー形式網羅）と進行中スレッドにおける返信先候補提示・空配列逃げ道完全撤廃（項目179連携）**:
+36. **ふたばスレッド要約・被返信集計（全キー形式網羅）と進行中スレッドにおける引用あり／引用なし使い分け・返信先候補提示（項目179改訂連携）**:
     - `board_prompts.py` の `calculate_img_thread_reply_counts` において、`post_no`（数字のみ）、`No.post_no`（プレフィックス付き）、およびレス番号 `r_num`（`number`）の全表記形式で被返信数を辞書登録し、参照元のキー形式の揺れによるカウント漏れ・被返信0誤判定を完全に排除すること。
     - `format_img_thread_summary` において、被返信数があるレスに `[返信:N件]` を付与し、直近レスが引用している親レス（被返信ありのホットな話題起点）を最大3件抽出した `--- 直近で返信がついている注目の会話レス（返信先候補） ---` を一覧直前に配置すること。また、被返信数が0で引用（`>`）を持たない孤立レスには `[独立発言・返信非推奨]` ラベルを明記し、LLMが直近レス一覧の孤立発言を選んでしまう事故を抑制すること。
-    - `build_img_thread_post_prompt` において、10レス以上の進行中スレッドでは空配列許可文言を完全排除し、「必ず【直近で返信がついている注目の会話レス】から返信対象のレス番号を選び、quote_post_numbers に必ず1件入れてください。[独立発言・返信非推奨] のレスや空配列 [] の指定は厳禁です」と指示して返信先候補からの選択を絶対義務化すること（10レス未満の初期スレッドのみ空配列 `[]` 単独投稿を許可）。
+    - `build_img_thread_post_prompt` において、10レス以上の進行中スレッドでは「【進行中スレッドの引用あり／引用なし使い分けルール】」を提示し、スレの今の主流トピックや最新レス直下へ普通に返す場面は引用なし（`quote_post_numbers: []`、ただしOPだけを見て今のスレの流れを無視したズレ発言は厳禁）、2レス以上前の特定レスや【直近で返信がついている注目の会話レス】へ明確に返す場面・並行話題で対象明示が必要な場面は引用あり（`quote_post_numbers: ["No.xxxx"]`、【返信あり】レス優先・`[独立発言・返信非推奨]` レスへの勝手な引用は厳禁）を自然に使い分けさせること（10レス未満の序盤スレッドでもOP全体や今の流れへの感想は空配列 `[]` の普通レスとし、特定レスへ返したい場合のみ引用指定を許容）。また `build_img_thread_post_system_prompt`（Step C および引用・本文分離ルール）も同一方針で統一し、プロンプト内の自己矛盾を排除すること。
 
 37. **本文引用逆引きによる親子ツリーラベル化・マクロ話題遷移注入・メタ逃げ禁止および看板詐欺構図共感（ふたば & Discord）**:
     - `board_prompts.py` の `format_img_thread_summary` において、`find_img_thread_quoted_posts` を活用し、各レスのヘッダーに親子関係ラベル（`[>>XX への返信]`、`[スレッド全体への独立発言（直前レスへの返信ではない）]`、`[スレ画・定型への独立引用]`）を自動付与してフラットな時系列誤認を防止すること。
@@ -426,6 +426,12 @@
     - アクティブなハーネスオーバーレイ（Guardrails / Tool Guidance / On-demand Skills / Inspector Hints）の TTL キャッシュ取得およびプロンプト注入ブロック整形は兄弟モジュール `prompt_manager/overlay_injector.py`（`is_harness_overlay_enabled`, `clear_overlay_cache`, `get_cached_overlay_snapshot`, `fetch_active_overlay`, `render_overlay_prompt_blocks`）へ集約し、巨大ファイルである `prompt_manager/builder.py` には import と最小限の呼び出し配線（および `working_ctx` への `active_overlay_version` / `fired_skill_ids` 記録）のみを置くこと。
     - `fetch_active_overlay` はモジュールレベル TTL キャッシュ（既定 `HARNESS_OVERLAY_CACHE_TTL_SEC=60` 秒）を使用し、`HARNESS_OVERLAY_ENABLED`（既定 `True`）が無効・メソッド未定義・例外送出・アクティブオーバーレイ未存在時はすべて fail-open（`None`）で従来プロンプトを 1 文字も変更しないこと。
     - `render_overlay_prompt_blocks` は `harness.agent.overlay.match_overlay_skills` を優先使用し（import 不可時は内蔵フォールバックマッチャーで同等動作）、現在ターンの `scope`・`user_text`・`context_text`・`intent_tags` に一致する On-demand Skill を最大 3 件選択する。`combined_reply_block` が `HARNESS_OVERLAY_MAX_PROMPT_CHARS`（既定 `700`）を超える場合はスキル行単位で丸ごとドロップし途中で切らないこと。また `builder_parts/trimming.py` では `【ハーネス補助方針】` / `【状況別スキル】` を段階 2 トリミング対象として保護セクションより先に削減可能とすること。回帰テスト: `tests/test_overlay_injector.py`。
+98. **画像スレッド補助4関数の正本統一（§196）**:
+    - 画像スレッド補助4関数（`_normalize_img_reply_no`, `_extract_img_quote_lines`, `_find_img_thread_post`, `_format_img_thread_post_header`）は `front.hutaba.utils` が正本であり、`prompt_manager/board_prompts.py` 側にローカル定義を複製しないこと。
+    - 規則94の循環インポート防止規約に従い、`board_prompts.py` では冒頭の `if TYPE_CHECKING:` と全関数定義完了後の末尾 `if not TYPE_CHECKING:` の遅延 import にのみこれら4関数を配置し、オブジェクト同一性を維持すること（回帰テスト: `tests/test_board_prompts.py`）。
+99. **parser/validation.py の validation_parts への段階分割（§202）**:
+    - `parser/validation.py` の全41関数および関連定数は、責務別に分割した `parser/validation_parts/` パッケージ（`parrot.py` 14関数・`abnormal.py` 14関数・`character_and_unknown.py` 9関数・`persona_tone.py` 4関数）へ純粋移設し、`parser/validation.py` 側は全関数・公開/内部定数および既存の `.cleaner` / `.patterns` 経由参照を再エクスポートする薄いファサードとして維持すること（利用側の import パスを無変更に保つ）。
+    - `validation_parts/*` から `parser/validation.py` への逆参照（循環 import）を禁止し、パーツ間依存は `character_and_unknown.py` → `parrot.py`（`_is_short_noun_reaction_clause` のみ）の一方向に固定すること。ロガーは `validation_parts/__init__.py` の共有 `VALIDATION_LOG` を通じて従来のロガー名（`harness.agent.prompt_parser.parser.validation`）を維持すること。
 
 
 ---
@@ -447,3 +453,10 @@
 - 新規コードは、同ディレクトリの兄弟モジュール（新規ファイル）、または既存の分割パッケージ（例: front/hutaba/client/img2channet_parts/）へ新設し、巨大ファイル側の変更は import と呼び出し箇所の最小限に留めること。
 - 既存コードの小規模な修正（バグ修正・文言やパラメータの変更など）はこの限りではない。
 - ファイルを新規作成した場合は、customize_for_github.py による公開エクスポートの対象に含まれているかを必ず確認すること（対象外だと公開側から静かに消える）。
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、システム/ユーザー/掲示板プロンプトの文面変更、思考タグ除去・サルベージ、出力サニタイズ・ガード判定（オウム返し・口調・否認・逸脱等）を変更した場合は、**組み立てたプロンプトを実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせ、生応答のパース・サニタイズ・ガード通過まで確認する疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイントのみとし、**Discord・ふたば・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。

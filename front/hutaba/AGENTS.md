@@ -124,8 +124,9 @@
   - 相手の困りごとに対する実用的な解決策ヒント（`>>483 解決ヒント調査`）をプロンプトへ注入し、長文丸写しや自己投影語りを抑止して実践的なアドバイスを生成。
 - **自己投影共感ミラーリングの厳格検知 (`_img2chan_comment_parrot_reason`):**
   - 相談・困りごとレスに対して「私も〜探してて困ったことあるんですよ」「自分も〜で悩んだことある」と主語を自分に置き換えて同調するだけで具体的な解決策（`クロール`, `スクレイピング`, `チェック`, `確認`, `探すと`, `探ったら`, `残って`, `放置`, `ツール`, `スクリプト`, `拡張機能`, `通知`, `差分`, `巡回`, `代替`, `しか無い` 等）を含まない空虚な返信を `self_projection_sympathy_mirror`（BAN-168/BAN-171）として検知・棄却し、`anti_parrot` バリアントで再試行。
-- **特定ペルソナ依存の排除と判定・正規化の汎用化 (`_SELF_PROJECTION_SYMPATHY_RE`, `_SIBLING_PERSONA_SUFFIX_RE`, `_normalize_for_sibling_plagiarism_check`):**
+- **特定ペルソナ依存の排除と判定・正規化の汎用化 (`_SELF_PROJECTION_SYMPATHY_RE`, `_matches_self_projection_sympathy`, `_SIBLING_PERSONA_SUFFIX_RE`, `_normalize_for_sibling_plagiarism_check`):**
   - 掲示板監視共通ロジックに直書きされていた特定キャラ名や感嘆詞（「コイト」「ぴゃっ」等）を完全排除し、普遍的な日本語一人称（`私`, `わたし`, `あたし`, `僕`, `ぼく`, `俺`, `おれ`, `自分`, `うち`）および一般的語尾・フィラーによる正規化・検知へ汎用化。プロンプト追加指示や調査注記の例文も普遍的一人称へ統一。
+  - 静的正規表現（`_SELF_PROJECTION_SYMPATHY_RE` / `_SIBLING_PERSONA_SUFFIX_RE`）への特定キャラ名直書きを避けつつ、実行時には `img2chan_posting_parts/text_guards.py` の `_resolve_dynamic_first_persons` 経由で `BOT_FIRST_PERSON` を動的に解決し、`_matches_self_projection_sympathy`（自己投影共感ミラーリング判定）および `_normalize_for_sibling_plagiarism_check`（兄弟レス盗用正規化）へ自動反映する。
 
 ### 12. 事前Web調査メモのノイズ棄却注記 ＆ メタ検索失敗レポート（辞書引き報告）の検知・再生成リトライ
 - **事前調査メモのノイズ棄却注記付与 (`_resolve_hutaba_thread_topic_context`):**
@@ -166,13 +167,13 @@
 ### 16. 被返信レス事前確定 ＆ 引用剥奪の完全廃止と最多被返信レス強制合流（7重防御）
 
 > [!IMPORTANT]
-> **【ふたば引用ルールの決定版仕様表】（セクション14, 15, 16, 25の統合仕様）**:
+> **【ふたば引用ルールの決定版仕様表】（セクション14, 15, 16, 25, 71の統合仕様）**:
 > ふたばスレッドへの投稿における引用（`quote_post_numbers`）は、以下の3ケースに厳格に分岐します。エージェントは過去の過渡的記述に惑わされず、この仕様表に従ってください：
 >
 > | ケース | 条件 | 確定動作 | 根拠セクション |
 > | :--- | :--- | :--- | :--- |
 > | **ケースA: 個別返信** | `target_reply is not None` | **引用先不変性の死守:** 被引用数チェック・親レス探索・最多被返信合流を**一切実行せず**、指定された `target_reply.post_no` を100%固定して引用返信。新着ツッコミへの返信が親レスに乗っ取られるのを完全防止。 | セクション25 |
-> | **ケースB: 進行中スレッド自発投稿** | `target_reply is None` かつ 10レス以上 | **最多被返信レス強制合流:** 事前に最多被返信レスを特定。LLMが孤立レスや空配列を出力した場合も、会話ツリー親レス解決または最多被返信レスへ強制合流して確実に1件の引用を成立。 | セクション15, 16 |
+> | **ケースB: 進行中スレッド自発投稿** | `target_reply is None` かつ 10レス以上 | **適応的使い分け（`HUTABA_QUOTE_MODE="adaptive"` 既定）:** 通常雑談では最多被返信レスの事前固定をスキップし、LLM が空配列 `[]` を選んだ場合や親なし孤立レス指定時・最新末尾直下（`tail_gap == 0`, `HUTABA_QUOTE_MIN_GAP > 0`、質問/相談・指示語始まり除く）は引用を外して普通レス化。2レス以上前の被返信レスや親レス補正先・相談/質問レスは引用を維持。旧来の強制合流へ戻す場合は `HUTABA_QUOTE_MODE="always_quote"` キルスイッチを使用。 | セクション15, 16, 71 |
 > | **ケースC: 初期スレッド自発投稿** | `target_reply is None` かつ 10レス未満 | **単独レス許容:** 誰からも返信されていないレスへの無理な引用は剥奪し、空配列 `[]` の本文のみ単独レス（独立発言）として投稿。 | セクション14 |
 
 - **事前返信先確定ガード (`_execute_img2chan_thread_post`):**
@@ -448,8 +449,8 @@
   - 明示的な返信タスク（`target_reply is not None`）では従来通りサルベージ本文を使用するが、`log.warning` で `_salvaged` 採用を記録する。
 - **固有語出所によるキメラ検出（セクション8: `find_chimera_sentences`）:**
   - 兄弟レス盗用チェック（セクション7）の文字単位最長共通部分文字列では、語を置換した言い換え（「ガブリエルの尻押してくれるのもイイ」→「ガブの尻押す系は本当にイイですね」等）を捕捉できないため、セクション8として `find_chimera_sentences` を追加。
-  - 対象レス・OPに含まれない固有語（2文字以上のカタカナ連続・漢字連続、汎用語・ストップワード除外）を単一の兄弟レスから2語以上借りて構成された文を `ParrotReason("sibling_entity_chimera", ...)` として棄却し、既存の `anti_parrot` リトライ経路へ乗せる。
-  - 対象レスまたはOPの固有語を1語でも含む文は「対象に錨打ちされている」として対象外とする。
+  - 引用返信時（`plain_post=False` または `target_text` あり）は、対象レス・OPに含まれない固有語（2文字以上のカタカナ連続・漢字連続、汎用語・ストップワード除外）を単一の兄弟レス（引用行 `>...` 除去後の本文）から2語以上借りて構成された文を `ParrotReason("sibling_entity_chimera", ...)` として棄却し、既存の `anti_parrot` リトライ経路へ乗せる。対象レスまたはOPの固有語を1語でも含む文は「対象に錨打ちされている」として対象外とする。
+  - 引用なし普通レス時（`plain_post=True` かつ `target_text` が空、`policy_mixin.py` で `target_reply is None` の場合に適用）は、スレッド直近レス1件の話題語への自然な反応を誤棄却せず、**異なる2件以上の兄弟レスから互いに重複しない固有語群（各2語以上）を寄せ集めた複数レス合成キメラ**のみを `sibling_entity_chimera`（該当全レス番号を `matched_sibling_post_nos` へ格納）として棄却する（単一レスの丸パクリはセクション7A `sibling_reply_plagiarism` が引き続き遮断する）。
 
 ### 35. そうだね学習の保存ログと断片テンプレート保存ガード
 - **保存成功ログ（`_analyze_and_store_img2chan_soudane_insight`）:**
@@ -592,6 +593,32 @@
 - **投稿前否認ガード (`img2chan_posting_parts/text_guards.py`, `img2chan_posting_parts/reaction_reply_guard.py`):** 対象レスが §191 判定に該当し、生成された返信が理解否認・説明要求パターンに一致した場合は、既存の `_build_img2chan_followup_retry_prompt`（`policy_mixin.py`）に §191 の注記を添えた再試行プロンプトで**最大1回**だけ再生成する（再生成結果にも既存検査を通常適用）。再生成後も否認が残る場合は、ふたばの返信は相手が返信を待つ性質のものではなく否認文を投稿するより返信が1件欠ける方が害が小さいという判断に基づき投稿せず破棄する（スレ監視は通常継続）。ゲートは `HUTABA_DENIAL_GUARD_ENABLED`（既定 `True`）、ログは `[HUTABA_DENIAL_GUARD]`（`outcome=regenerated` / `outcome=dropped` を区別、対象外時は出さない）。検出・再生成準備の例外時は fail-open。
 - **否認パターン相互参照:** 否認パターン集合（`REACTION_DENIAL_PATTERNS` / `find_reaction_denial_reason` / `is_reaction_denial_reply`）は、段階0-d の判断（§192 未実施および `front.discord` 直接 import 禁止・依存引き込み回避）により `img2chan_posting_parts/text_guards.py` と `front/discord` 節89（§192）の双方に置く同一パターン集合の複製である。片方を変更したら必ず他方も見直すこと。回帰テスト: `front/hutaba/tests/test_hutaba_reaction_reply.py`。
 
+### 68. 画像スレッド補助の正本統一と posting/deps 重複フォールバック整理（§195）
+- **画像スレッド補助の正本統一 (`front/hutaba/utils.py`, `client/img2channet_parts/20_post_text.py`):** `front.hutaba.utils` は標準ライブラリのみの完全葉モジュールを維持し、`_normalize_img_post_no` に加えて画像スレッド補助4関数（`_normalize_img_reply_no`, `_find_img_thread_post`, `_extract_img_quote_lines`, `_format_img_thread_post_header`）の正本とする（§196 `prompt_parser` との共有契約）。`client/img2channet_parts/20_post_text.py` のローカル重複定義を除去して `front.hutaba.utils` からの再エクスポートへ置換し、`img2chan.py` / `img2channet.py` の公開名を維持する。
+- **`posting` / `deps` 二重フォールバック削減 (`monitor/img2chan_posting_parts/deps.py`, `monitor/img2chan_posting.py`):** `deps.py` と `img2chan_posting.py` の `_normalize_img_post_no` 重複 `try/except` 定義を除去して `front.hutaba.utils` から直接 import する。さらに `img2chan_posting.py` のテスト非 patch 重複 `try/except`（`sanitize_memory_candidates`, `find_persona_tone_loss` / `persona_tone_reason_message`, スラング関数群 `SlangEntry` / `filter_query_terms_by_slang` / `format_slang_guidance_for_prompt` / `lookup_slang_in_text`）を除去し、`img2chan_posting_parts/deps.py` からの再エクスポートに統一する（テストの `mock.patch` 対象である `extract_named_term_candidates` と `img2chan_reply_guards` 束縛、およびその他 patch 対象属性は維持する）。
+
+### 69. 口調マーカー正規化の lib 統一と自己名呼びかけ未使用関数の整理（§200）
+- **口調マーカー正規化の `lib.text_utils` 統一 (`monitor/img2chan_posting_parts/grounding.py`):** ローカル定義していた `_resolve_persona_tone_markers` を削除し、共通基盤 `lib.text_utils.resolve_persona_tone_markers`（§197）を `_resolve_persona_tone_markers` として再エクスポートする（`monitor/img2chan_posting.py` の再エクスポートおよびテストの import 互換性を維持）。
+- **自己名呼びかけ未使用関数の除去 (`monitor/img2chan_reply_guards.py`):** 呼び出し元の無い `find_self_name_vocative` を除去し、現役5関数（`collect_self_names` / `strip_self_name_vocative` / `is_self_name_guard_enabled` / `is_video_caution_enabled` / `build_video_caution_note`）のみを維持する（`tests/test_img2chan_reply_guards.py` の `strip_self_name_vocative` 等すべての現役検証は維持）。
+
+### 70. 動的 `BOT_FIRST_PERSON` 自己投影・正規化対応および投稿前メタ疎外感逃避ガード（Ban #171 / #185）
+- **動的 `BOT_FIRST_PERSON` 対応 (`img2chan_posting_parts/text_guards.py`, `img2chan_posting_parts/policy_mixin.py`):** `_SELF_PROJECTION_SYMPATHY_RE` や `_SIBLING_PERSONA_SUFFIX_RE` の静的正規表現定義を変更せず、`_resolve_dynamic_first_persons` で設定値 `BOT_FIRST_PERSON`（最大16文字）を実行時解決する。`_matches_self_projection_sympathy`（`_img2chan_comment_parrot_reason` 経由）により設定一人称を用いた自己投影共感ミラーリングを検知・棄却し、`_normalize_for_sibling_plagiarism_check` でも設定一人称を動的に除去する。
+- **投稿前メタ疎外感逃避ガード (`_has_hutaba_meta_alienation`, `_img2chan_comment_parrot_reason`, `_build_img2chan_followup_retry_prompt`):** 非引用本文に「置いてけぼり」「置いていかれる」「蚊帳の外」「仲間外れ」「ハブられ」「話/会話/話題についていけない」等のメタ疎外感逃避表現が含まれる場合、`meta_alienation_escape` として投稿前に検知・棄却し、メタ疎外感逃避・主語取り違え禁止ルールを添えた `anti_parrot` リトライへ回す。誤検知防止のため、対象レス（`target_reply`）または OP（`title` / `op_text`）自体に該当語が含まれる場合（話題語一致）および引用行のみに含まれる場合は免除する。`monitor/img2chan_posting.py`（100KB 上限近傍）は変更せず、`img2chan_posting_parts/` 側で完結させる。
+
+### 71. 「引用あり (`>`) vs 引用なし（普通レス）」の適応的使い分け（`HUTABA_QUOTE_MODE="adaptive"` / Ban #179 改訂）
+- **背景と設計方針:** 実際のふたば進行中スレッドでは住人のレスは引用なし普通レス（約6割）と引用ありレス（約4割）が自然に混在するが、従来の10レス以上強制引用は 100% 引用付きレスしか出せず不自然な無関係引用合流を招いていた。Ban #179 の中核（①明示的個別返信 `target_reply is not None` の引用先不変性 100% 死守、②誰からも返信されていない孤立レスへの勝手な引用禁止）を維持したまま、進行中スレ自発投稿における適応的使い分けを導入する。
+- **純粋判定モジュール (`monitor/img2chan_posting_parts/quote_mode.py`):** 100KB 巨大ファイル規則に従い、`img2chan_posting.py` へ新規関数を追加せず `quote_mode.py` に以下を集約する。
+  - `resolve_hutaba_quote_mode()` / `resolve_hutaba_quote_min_gap()`: 環境変数または設定から `HUTABA_QUOTE_MODE`（既定 `"adaptive"`、キルスイッチ `"always_quote"` / `"legacy"` / `"strict"`）と `HUTABA_QUOTE_MIN_GAP`（既定 `2`、下限 `0`）を解決。
+  - `should_preassign_hot_target(...)` / `is_preassignable_consultation_post(...)`: `execution_mixin.py` で進行中スレ自発参加時の事前ターゲット固定を制御。`adaptive` では真の相談・質問レス（`?`/`？`・`_HUTABA_CONSULTATION_RE`、またはスレ画/添付画像あり＋明示画像特定語。画像なし雑談内の「誰だコイツ」等の慣用表現は除外）のみ事前固定し、通常雑談では事前固定をスキップして LLM の文脈判断へ委ねる（`[hutaba] [QUOTE_MODE]` INFO ログ出力）。`always_quote` 指定時は従来通り最多被返信レスを事前固定する。
+  - `resolve_thread_post_no(...)` / `collect_valid_spontaneous_quote_posts(...)`: LLM が 10桁 `post_no` に加えて短桁レス連番（`"12"`, `"No.12"`, `">>12"` 等）を出力した場合もスレッド内の実 `post_no` へ正規化し、被返信ありレスまたは親レス（被返信あり）のみを抽出する。
+  - `decide_hutaba_spontaneous_quotes(...)`: `target_reply is None` の自発投稿時に最終 `quote_post_numbers`・理由・`tail_gap` を決定し、`[hutaba] [QUOTE_MODE] mode=%s quoted=%s reason=%s gap=%s url=%s` を INFO ログ出力する。
+    1. `adaptive` で LLM が空配列 `[]` を返した場合はそのまま普通レス（`adaptive_llm_plain_post`）。
+    2. `adaptive` で親なし孤立レスを指定した場合は無関係な最多被返信レスへ強制合流せず普通レス化（`adaptive_isolated_to_plain`）。親レス（被返信あり）へ補正できた場合は親引用を維持。
+    3. `adaptive` で引用先が最新末尾直下（`tail_gap == 0` かつ `HUTABA_QUOTE_MIN_GAP > 0`）であり、対象レスが質問・相談（URL 内 `?` および引用行を除く）でも生成本文が指示語（「これ」「それ」「あれ」「その」等）始まりでもない場合は引用を省略して普通レス化（`adaptive_tail_immediate_plain`）。2レス以上前や質問・指示語依存時は引用維持（`adaptive_quoted_reply`）。
+    4. `always_quote` キルスイッチ時は従来の最多被返信レス強制合流（`always_quote_forced_merge`）へ戻る。
+- **普通レス化時のキメラ検査連携（§34 連携）:** `adaptive` モードで普通レス化（`adaptive_llm_plain_post` / `adaptive_isolated_to_plain` / `adaptive_tail_immediate_plain`）され `effective_target_reply is None` となった場合、`_img2chan_comment_parrot_reason` セクション8は `find_chimera_sentences(..., plain_post=True)` を呼び出す。これにより単一兄弟レスの話題語に対する自然な普通レス反応を誤棄却せず、異なる2件以上の兄弟レスから非重複固有語（各2語以上）を寄せ集めた複数レス合成キメラのみを `sibling_entity_chimera` として棄却する（単一レス丸パクリはセクション7Aが引き続き遮断）。
+- **回帰テスト:** `front/hutaba/tests/test_hutaba_quote_mode.py` および `front/hutaba/tests/test_hutaba_module.py`（`adaptive` / `always_quote` 両対応）。
+
 ---
 
 ## 🚫 境界条件と禁止事項（最重要）
@@ -626,4 +653,11 @@ PYTHONPATH=mock_libs:. mypy --config-file mypy.ini front/hutaba
 - 新規コードは、同ディレクトリの兄弟モジュール（新規ファイル）、または既存の分割パッケージ（例: front/hutaba/client/img2channet_parts/）へ新設し、巨大ファイル側の変更は import と呼び出し箇所の最小限に留めること。
 - 既存コードの小規模な修正（バグ修正・文言やパラメータの変更など）はこの限りではない。
 - ファイルを新規作成した場合は、customize_for_github.py による公開エクスポートの対象に含まれているかを必ず確認すること（対象外だと公開側から静かに消える）。
+
+## 🧪 実 LLM（Live LLM）疎通テストの必須化
+- **モック単体テスト＋実 LLM テストの 2 層検証:** 従来のモック単体テスト（`PYTHONPATH=mock_libs:. pytest ...`）に加えて、レス文生成・投稿前ガード（口調/自己名/否認/未接地）・候補比較・投稿後感情生成等 LLM 応答に依存する変更を行った場合は、**実際の稼働 LLM エンドポイント（Ollama / `llama-server` / `llama_gateway`）へ実際に問い合わせる疎通テスト**を実施すること。
+- **実行方法（`mock_libs` 外し＋実環境設定）:** `mock_libs/aiohttp` は実 HTTP 通信を `NotImplementedError` で遮断するため、実 LLM テスト時は `PYTHONPATH` から `mock_libs` を外して実環境の `aiohttp` を使用し、`.env` または環境変数（`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `OLLAMA_MIDDLE_MODEL`, `OLLAMA_USE_OPENAI_API` 等。`config_test` のダミーモデル名は使わない）で実稼働モデルへ接続すること。
+- **既存モックテストとの分離:** 実 LLM へ接続する pytest テストを追加する場合は、既存のモック単体テストやオフライン環境を壊さないよう、環境変数ゲート（`LIVE_LLM_TEST=1`）または `@pytest.mark.live_llm` で分離すること（例: `PYTHONPATH=. LIVE_LLM_TEST=1 pytest -v -m live_llm ...`）。
+- **外部投稿・本番データ保護の厳守:** 実通信の対象は LLM 推論エンドポイントのみとし、**ふたば（`*.2chan.net`）・Discord・X への実投稿や本番 DB・本番設定ファイル（`config_*.py`）の書き換えは絶対に行わないこと**（スレッド入力はフィクスチャ、投稿実行はモック、DB 検証時は一時 SQLite または `:memory:` を使用）。
+- **接続不可時の誠実な報告:** 実 LLM サーバが停止中・到達不可・タイムアウト等で問い合わせできなかった場合は、モックテストの結果だけで完了とみなさず、実 LLM 疎通テストが未実施／失敗した事実と接続先・エラー内容を必ず明示報告すること。
 
