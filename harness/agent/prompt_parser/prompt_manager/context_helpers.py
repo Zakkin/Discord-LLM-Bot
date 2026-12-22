@@ -889,3 +889,43 @@ async def _check_context_flow(
         )
         or default_flow
     )
+
+
+def is_research_memo_relevant(memo: str, *, keywords: list[str]) -> bool:
+    """事前調査メモがスレッド関連キーワードと関連するか決定的に判定する（§234・fail-open）。
+
+    - keywords が空（または2文字以上の有効語が0件）、あるいは memo が空の場合は
+      判定材料不足として関連あり（True）を返す（fail-open）。
+    - 大文字小文字を区別しない部分一致でいずれかの有効語が memo に含まれれば True。
+    - いかなる入力でも例外を送出しない。
+    """
+    try:
+        if not isinstance(memo, str) or not memo.strip():
+            return True
+        if not keywords:
+            return True
+        valid_keywords: list[str] = []
+        for raw_kw in keywords:
+            if not isinstance(raw_kw, str):
+                continue
+            cleaned = raw_kw.strip()
+            if len(cleaned) >= 2:
+                valid_keywords.append(cleaned.casefold())
+        if not valid_keywords:
+            return True
+        memo_lower = memo.casefold()
+        return any(kw in memo_lower for kw in valid_keywords)
+    except Exception:
+        return True
+
+
+def filter_research_memo(memo: str, *, keywords: list[str]) -> str:
+    """関連ありなら memo をそのまま、関連なしなら空文字列を返す（§234・例外非送出）。"""
+    try:
+        if not isinstance(memo, str):
+            return ""
+        if is_research_memo_relevant(memo, keywords=keywords):
+            return memo
+        return ""
+    except Exception:
+        return memo if isinstance(memo, str) else ""

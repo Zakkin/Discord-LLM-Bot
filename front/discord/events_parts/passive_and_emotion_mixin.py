@@ -20,7 +20,12 @@ from ollama_bot.common.emotion_helpers import emotion_scoring_enabled
 from harness.agent.prompt_parser.prompt_manager.context_helpers import (
     _find_last_assistant_message_text,
 )
+from front.discord.background_llm_control import (
+    register_cancellable_background_task,
+    unregister_cancellable_background_task,
+)
 from front.discord.common.discord_helpers import author_id, channel_id, content
+from front.discord.force_next_reply import should_pause_background_llm_for_force_next_reply
 from front.discord.utils import clean_user_input_text
 from lib.dispatch_utils import get_public_attr
 from harness.agent.memory_manager.summarizer import maybe_update_channel_summary
@@ -58,6 +63,7 @@ from front.discord.events_parts.base import (
 log = logging.getLogger("ollama_bot.ollama_chat_.events")
 
 _PUBLIC_REPLY_MODULE = "front.discord.reply.reply"
+_DEFAULT_EMOTION_LLM_SCORE_CARRYOVER_MAX_MESSAGES = 6
 
 
 def _public_attr(name: str, default: Any = None) -> Any:
@@ -102,13 +108,21 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
         counts[cid] = count
 
         if count % trigger == 0:
+            if should_pause_background_llm_for_force_next_reply(self):
+                log.info(
+                    "skipping passive channel maintenance while force_next_reply is active channel=%s (unreplied_count=%d)",
+                    cid, count,
+                )
+                return
             log.info(
                 "triggering passive channel maintenance for channel=%s (unreplied_count=%d trigger=%d)",
                 cid, count, trigger,
             )
             bg_task = asyncio.create_task(self._run_passive_channel_maintenance(message))
+            register_cancellable_background_task(self, bg_task)
 
             def _on_done(t: asyncio.Task[Any]) -> None:
+                unregister_cancellable_background_task(self, t)
                 with contextlib.suppress(asyncio.CancelledError):
                     exc = t.exception()
                     if exc:
@@ -125,47 +139,71 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
         if store is None:
             return
 
-        # 1. チャンネル文脈の取得
-        cache = getattr(self, "channel_context_cache", None)
-        context_lines: list[str] = []
-        if cache and cid in cache:
-            raw_items = list(cache[cid])
-            context_lines = [
-                str(item.get("line") if isinstance(item, dict) else item).strip()
-                for item in raw_items
-                if str(item.get("line") if isinstance(item, dict) else item).strip()
-            ]
+        yield_fn = getattr(self, "_yield_to_user_replies", None)
+        if callable(yield_fn):
+            await yield_fn()
+        if should_pause_background_llm_for_force_next_reply(self):
+            log.info("deferring passive channel maintenance due to active force_next_reply channel=%s", cid)
+            return
 
-        # 2. チャンネル要約の更新
-        try:
-            update_summary_fn = _public_attr("maybe_update_channel_summary", maybe_update_channel_summary)
-            await update_summary_fn(
-                cfg=cfg,
-                store=store,
-                guild_id=getattr(message.guild, "id", None),
-                channel_id=cid,
-                context_lines=context_lines,
-            )
-        except Exception as e:
-            log.warning("passive channel summary update failed: %s", e)
+        bg_lock = getattr(self, "_bg_llm_lock", None)
+        if bg_lock is None:
+            bg_lock = asyncio.Lock()
+            setattr(self, "_bg_llm_lock", bg_lock)
 
-        # 3. ユーザー関心事の更新
-        uid = author_id(message)
-        user_text = clean_user_input_text(content(message))
-        if uid is not None and user_text:
+        async with bg_lock:
+            if callable(yield_fn):
+                await yield_fn()
+            if should_pause_background_llm_for_force_next_reply(self):
+                log.info("deferring passive channel maintenance inside lock due to active force_next_reply channel=%s", cid)
+                return
+
+            # 1. チャンネル文脈の取得
+            cache = getattr(self, "channel_context_cache", None)
+            context_lines: list[str] = []
+            if cache and cid in cache:
+                raw_items = list(cache[cid])
+                context_lines = [
+                    str(item.get("line") if isinstance(item, dict) else item).strip()
+                    for item in raw_items
+                    if str(item.get("line") if isinstance(item, dict) else item).strip()
+                ]
+
+            # 2. チャンネル要約の更新
             try:
-                update_interests_fn = _public_attr("update_user_interests", update_user_interests)
-                await update_interests_fn(
+                update_summary_fn = _public_attr("maybe_update_channel_summary", maybe_update_channel_summary)
+                await update_summary_fn(
                     cfg=cfg,
                     store=store,
                     guild_id=getattr(message.guild, "id", None),
                     channel_id=cid,
-                    user_id=uid,
-                    user_text=user_text,
-                    context_lines=context_lines[-8:] if context_lines else None,
+                    context_lines=context_lines,
                 )
             except Exception as e:
-                log.warning("passive user interests update failed: %s", e)
+                log.warning("passive channel summary update failed: %s", e)
+
+            # 3. ユーザー関心事の更新
+            if callable(yield_fn):
+                await yield_fn()
+            if should_pause_background_llm_for_force_next_reply(self):
+                log.info("skipping passive user interests update due to active force_next_reply channel=%s", cid)
+                return
+            uid = author_id(message)
+            user_text = clean_user_input_text(content(message))
+            if uid is not None and user_text:
+                try:
+                    update_interests_fn = _public_attr("update_user_interests", update_user_interests)
+                    await update_interests_fn(
+                        cfg=cfg,
+                        store=store,
+                        guild_id=getattr(message.guild, "id", None),
+                        channel_id=cid,
+                        user_id=uid,
+                        user_text=user_text,
+                        context_lines=context_lines[-8:] if context_lines else None,
+                    )
+                except Exception as e:
+                    log.warning("passive user interests update failed: %s", e)
 
         # 4. アクティブスレッドのDB保存
         tracker = getattr(self, "thread_tracker", None)
@@ -246,8 +284,10 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
                 should_update_summary=is_interval_hit,
             )
         )
+        register_cancellable_background_task(self, bg_task)
 
         def _on_done(t: asyncio.Task[Any]) -> None:
+            unregister_cancellable_background_task(self, t)
             with contextlib.suppress(asyncio.CancelledError):
                 exc = t.exception()
                 if exc:
@@ -349,6 +389,13 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
                     log.warning("passive channel summary update failed: %r", e)
                     report_error("events._run_passive_memory_update", e)
 
+    def _get_emotion_score_carryover(self) -> dict[tuple[int | None, int | None], int]:
+        carryover = getattr(self, "_emotion_score_carryover", None)
+        if carryover is None or not isinstance(carryover, dict):
+            carryover = {}
+            self._emotion_score_carryover = carryover
+        return carryover
+
     def _schedule_emotion_update(
         self,
         message: discord.Message,
@@ -372,6 +419,27 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
             count = counters.get(key, 0) + 1
             counters[key] = count
 
+            carryover = self._get_emotion_score_carryover()
+            carryover_active = False
+            if key in carryover:
+                max_carryover = max(
+                    cfg_int(
+                        "EMOTION_LLM_SCORE_CARRYOVER_MAX_MESSAGES",
+                        _DEFAULT_EMOTION_LLM_SCORE_CARRYOVER_MAX_MESSAGES,
+                    ),
+                    0,
+                )
+                elapsed_messages = int(carryover.get(key, 0)) + 1
+                if elapsed_messages > max_carryover:
+                    carryover.pop(key, None)
+                    log.info(
+                        "TRACE emotion: carryover discarded after max messages channel=%s author=%s (elapsed=%d max=%d)",
+                        cid, uid, elapsed_messages, max_carryover,
+                    )
+                else:
+                    carryover[key] = elapsed_messages
+                    carryover_active = True
+
             # incoming_scores が未指定の場合は runtime / message からヒューリスティック評価
             eval_scores = incoming_scores
             if eval_scores is None:
@@ -389,7 +457,13 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
                             pass
 
             peak_val = max(eval_scores.values()) if eval_scores else 0.0
-            should_llm_score = (count % interval == 0) and (peak_val >= skip_peak)
+            interval_due = count % interval == 0
+            should_llm_score = (interval_due or carryover_active) and (peak_val >= skip_peak)
+            if carryover_active and should_llm_score:
+                log.info(
+                    "TRACE emotion: carryover scoring scheduled channel=%s author=%s",
+                    cid, uid,
+                )
 
             budget = getattr(runtime, "llm_budget", None)
             if not isinstance(budget, dict):
@@ -474,20 +548,32 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
                 except Exception as e:
                     log.warning("TRACE emotion: immediate heuristic update failed: %r", e)
 
+            cid = channel_id(message)
+            uid = author_id(message)
+            key = (cid, uid)
+
             # 返信キュー待機チェック: 後続メッセージがある場合は重いLLM感情採点をスキップ
             reply_queue = getattr(self, "_reply_queue", None)
             queue_size = reply_queue.qsize() if reply_queue is not None else 0
             if queue_size > 0 and incoming_scores is None:
+                if llm_scoring:
+                    carryover = self._get_emotion_score_carryover()
+                    if key not in carryover:
+                        carryover[key] = 0
+                    log.info(
+                        "TRACE emotion: scoring deferred by queue; carryover set channel=%s author=%s",
+                        cid, uid,
+                    )
                 log.info(
                     "TRACE emotion: skipping background LLM scoring due to pending reply queue (qsize=%d); heuristic applied channel=%s author=%s",
-                    queue_size, channel_id(message), author_id(message),
+                    queue_size, cid, uid,
                 )
                 return
 
             if not llm_scoring:
                 log.info(
                     "TRACE emotion: skipping background LLM scoring due to interval/peak gate; heuristic applied channel=%s author=%s",
-                    channel_id(message), author_id(message),
+                    cid, uid,
                 )
                 return
 
@@ -499,6 +585,8 @@ class _EventsPassiveAndEmotionMixin(_EventsPartsBase):
             state_timeout = self._emotion_update_timeout_sec(needs_scoring=incoming_scores is None)
             try:
                 async with bg_lock:
+                    if incoming_scores is None:
+                        self._get_emotion_score_carryover().pop(key, None)
                     reaction_result = await asyncio.wait_for(
                         self._update_emotion_state(
                             runtime_for_emotion,

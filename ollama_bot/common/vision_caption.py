@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
 import re
@@ -33,6 +34,10 @@ __all__ = [
 _DEFAULT_USER_AGENT = "discord-ai-bot/1.0"
 _DOWNLOAD_CHUNK_BYTES = 65536
 _NUM_CTX_ESCALATION_STEPS = (8192, 16384)
+_DEFAULT_VISION_MAX_REQUEST_BODY_BYTES = 950_000
+_VISION_REQUEST_BODY_OVERHEAD_BYTES = 2048
+_DEFAULT_VISION_DOWNSCALE_MAX_EDGE = 1280
+_DEFAULT_VISION_DOWNSCALE_JPEG_QUALITY = 80
 
 _DEFAULT_CAPTION_SYSTEM_PROMPT = (
     "あなたは画像分析・状況把握のアシスタントです。\n"
@@ -87,6 +92,100 @@ async def _release_vision_model(target_model: str) -> None:
         log.debug("release_ollama_model failed after vision: %r", e)
 
 
+def _resolve_int_cfg(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = cfg(name, default)
+    if raw in (None, "") or isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        value = int(raw)
+    elif isinstance(raw, str):
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            return default
+    else:
+        return default
+    return value if value >= minimum else default
+
+
+def _resolve_body_budget_bytes() -> int:
+    return _resolve_int_cfg(
+        "VISION_MAX_REQUEST_BODY_BYTES",
+        _DEFAULT_VISION_MAX_REQUEST_BODY_BYTES,
+    )
+
+
+def _resolve_downscale_options() -> tuple[int, int]:
+    max_edge = _resolve_int_cfg(
+        "VISION_DOWNSCALE_MAX_EDGE",
+        _DEFAULT_VISION_DOWNSCALE_MAX_EDGE,
+    )
+    quality = min(
+        _resolve_int_cfg(
+            "VISION_DOWNSCALE_JPEG_QUALITY",
+            _DEFAULT_VISION_DOWNSCALE_JPEG_QUALITY,
+        ),
+        100,
+    )
+    return max_edge, quality
+
+
+def _estimate_request_body_bytes(
+    images_b64: list[str],
+    *,
+    system_prompt: str,
+    user_prompt: str,
+) -> int:
+    images_bytes = sum(len(img) for img in images_b64)
+    sys_bytes = len((system_prompt or "").encode("utf-8"))
+    usr_bytes = len((user_prompt or "").encode("utf-8"))
+    return images_bytes + sys_bytes + usr_bytes + _VISION_REQUEST_BODY_OVERHEAD_BYTES
+
+
+def _downscale_image_b64(image_b64: str, *, max_edge: int, quality: int) -> str:
+    """長辺が max_edge を超える画像のみ縮小して JPEG 再エンコードした Base64 を返す。
+
+    再エンコード後に元の Base64 より大きくなる場合、デコード・画像展開に失敗した場合、
+    または Pillow が利用できない場合は元の文字列をそのまま返す。
+    """
+    if not image_b64 or max_edge <= 0:
+        return image_b64
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return image_b64
+
+    clamped_quality = max(1, min(int(quality), 100))
+    try:
+        raw_bytes = base64.b64decode(image_b64)
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            if max(opened.size) <= max_edge:
+                return image_b64
+            img = ImageOps.exif_transpose(opened) or opened
+            if img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            ):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            else:
+                img = img.copy()
+            resampling = getattr(Image, "Resampling", Image)
+            img.thumbnail((max_edge, max_edge), resampling.LANCZOS)
+            out_buf = io.BytesIO()
+            img.save(out_buf, format="JPEG", quality=clamped_quality, optimize=True)
+    except Exception:
+        return image_b64
+
+    encoded_b64 = base64.b64encode(out_buf.getvalue()).decode("ascii")
+    if len(encoded_b64) > len(image_b64):
+        return image_b64
+    return encoded_b64
+
+
 async def _describe_single_image_b64(
     image_b64: str,
     *,
@@ -98,7 +197,32 @@ async def _describe_single_image_b64(
     num_ctx_candidates: list[int],
     timeout_sec: float,
     image_index: int | None = None,
+    _already_downscaled: bool = False,
 ) -> str:
+    prepared_b64 = image_b64
+    if not _already_downscaled:
+        max_edge, jpeg_quality = _resolve_downscale_options()
+        prepared_b64 = _downscale_image_b64(
+            prepared_b64,
+            max_edge=max_edge,
+            quality=jpeg_quality,
+        )
+
+    body_budget = _resolve_body_budget_bytes()
+    est_bytes = _estimate_request_body_bytes(
+        [prepared_b64],
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+    )
+    if est_bytes > body_budget:
+        log.warning(
+            "[vision] image exceeds gateway body budget: est_bytes=%d budget=%d model=%s",
+            est_bytes,
+            body_budget,
+            target_model,
+        )
+        return ""
+
     for attempt_idx, attempt_num_ctx in enumerate(num_ctx_candidates):
         if attempt_idx > 0:
             log.info(
@@ -112,7 +236,7 @@ async def _describe_single_image_b64(
                 system_prompt=system_prompt,
                 think=False,
                 model=target_model,
-                images=[image_b64],
+                images=[prepared_b64],
                 temperature=temperature,
                 num_predict=num_predict,
                 num_ctx=attempt_num_ctx,
@@ -203,9 +327,44 @@ async def describe_images_b64(
     resolved_system_prompt = _DEFAULT_CAPTION_SYSTEM_PROMPT if system_prompt is None else system_prompt
     resolved_user_prompt = _DEFAULT_CAPTION_USER_PROMPT if user_prompt is None else user_prompt
 
+    max_edge, jpeg_quality = _resolve_downscale_options()
+    prepared_images = [
+        _downscale_image_b64(img, max_edge=max_edge, quality=jpeg_quality)
+        for img in valid_images
+    ]
+
+    body_budget = _resolve_body_budget_bytes()
+    kept_images = list(prepared_images)
+    initial_est_bytes = _estimate_request_body_bytes(
+        kept_images,
+        system_prompt=resolved_system_prompt,
+        user_prompt=resolved_user_prompt,
+    )
+    dropped_count = 0
+    while kept_images and _estimate_request_body_bytes(
+        kept_images,
+        system_prompt=resolved_system_prompt,
+        user_prompt=resolved_user_prompt,
+    ) > body_budget:
+        kept_images.pop()
+        dropped_count += 1
+
+    if dropped_count > 0:
+        log.warning(
+            "[vision] dropped %d trailing image(s) to fit gateway body budget: "
+            "est_bytes=%d budget=%d kept=%d model=%s",
+            dropped_count,
+            initial_est_bytes,
+            body_budget,
+            len(kept_images),
+            target_model,
+        )
+    if not kept_images:
+        return []
+
     descriptions: list[str] = []
     try:
-        for idx, img_b64 in enumerate(valid_images, 1):
+        for idx, img_b64 in enumerate(kept_images, 1):
             text = await _describe_single_image_b64(
                 img_b64,
                 target_model=target_model,
@@ -216,6 +375,7 @@ async def describe_images_b64(
                 num_ctx_candidates=num_ctx_candidates,
                 timeout_sec=describe_timeout,
                 image_index=idx,
+                _already_downscaled=True,
             )
             if text:
                 descriptions.append(text)

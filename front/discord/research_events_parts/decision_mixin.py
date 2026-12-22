@@ -1,6 +1,7 @@
 """返信前リサーチの要否判定・モード正規化・ログイン壁判定を担当するMixin。"""
 import logging
 import re
+import time
 from typing import Any
 
 import discord
@@ -29,7 +30,12 @@ from ollama_bot.common.config_helpers import (
     cfg_persona_namespace,
 )
 from ollama_bot.ollama_chat_.ollama_chat_types import MessageRuntime
-from front.discord.turn_budget import record_turn_budget_skip, turn_budget_exceeded
+from front.discord.turn_budget import (
+    format_turn_budget_breakdown,
+    record_turn_budget_call,
+    record_turn_budget_skip,
+    turn_budget_exceeded,
+)
 from front.discord.research_events_parts.base import (
     _ResearchPartsBase,
     _extract_first_hutaba_thread_url,
@@ -409,7 +415,10 @@ class _ResearchDecisionMixin(_ResearchPartsBase):
                 budget["research_decision"] = 0
         elif bool(rule_info.get("should_consult_model")):
             if turn_budget_exceeded():
-                log.info("[TURN_BUDGET] skipping research decision LLM due to exceeded turn budget; using rules only")
+                log.info(
+                    "[TURN_BUDGET] skipping research decision LLM due to exceeded turn budget; using rules only breakdown=%s",
+                    format_turn_budget_breakdown(),
+                )
                 record_turn_budget_skip("research_decision")
                 budget = getattr(runtime, "llm_budget", None)
                 if isinstance(budget, dict):
@@ -418,6 +427,7 @@ class _ResearchDecisionMixin(_ResearchPartsBase):
                 # 従来経路（単独LLM呼び出し）
                 model_fallback = cfg("OLLAMA_MIDDLE_MODEL", cfg("OLLAMA_UTILITY_MODEL", cfg("OLLAMA_MODEL", "")))
                 decision_model = str(cfg("REPLY_RESEARCH_DECISION_MODEL", model_fallback) or "")
+                t0_dec = time.monotonic()
                 try:
                     if decision_model:
                         runtime.utility_models_used.add(decision_model)
@@ -442,6 +452,8 @@ class _ResearchDecisionMixin(_ResearchPartsBase):
                         budget["research_decision"] = 1
                 except Exception as e:
                     log.warning("reply research decision failed; using rules only: %r", e)
+                finally:
+                    record_turn_budget_call("research_decision", time.monotonic() - t0_dec)
 
         user_text = str(runtime.original_user_text or "").strip()
         howto_keywords = (

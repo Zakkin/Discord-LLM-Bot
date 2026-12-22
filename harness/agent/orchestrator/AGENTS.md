@@ -133,6 +133,14 @@
 24. **lesson_extraction / output_evaluation 共通活動検索・middle モデル解決の集約（§206）**:
     - `lesson_extraction.py` および `output_evaluation.py` で共通する `bot_activities` 検索処理と middle 系モデル解決処理は、`_activity_helpers.py`（`search_bot_activities_safe`, `resolve_middle_model`）へ集約し、両モジュールへローカルの `async def _search` を再実装しないこと。
     - 両モジュールは `search_bot_activities_safe as _search` としてインポートし、`resolve_lesson_model` / `resolve_output_eval_model` は各モジュール側の `cfg` パッチ互換を維持するため `resolve_middle_model(cfg)` へ委譲すること（`__all__` および §140 の廃止モデル既定値禁止を維持）。
+25. **自発発言の種クールダウン・直近話題回避・重複リトライ種差し替え（§212）**:
+    - `proactive_parts/seed_cooldown.py` は `proactive.py` / `proactive_parts/prompts_mixin.py` / `monologue.py` から共有される、循環参照非依存（親の `orchestrator.proactive` を import しない）の種クールダウン・話題回避ヘルパー群である。抽象集合の型注釈には `from collections.abc import ..., Set as AbstractSet` を用い、存在しない `collections.abc.AbstractSet` を参照しないこと。
+    - 種の選択時（`memory`, `user_interest`, `img`, `x`, `monologue`）は `PROACTIVE_SEED_COOLDOWN_SEC`（コード側既定 `21600`＝6時間）以内の使用済み種を除外し、送信済みだけでなく候補生成した種（棄却候補含む）も `_proactive_seed_usage` へ記録すること（新規 DB ファイル作成禁止）。全種がクールダウン内の場合は最古使用の種へフォールバックして自発発言を止めないこと。直近話題要約と2語以上重複する種も他種優先で後回しにすること（`seed_overlaps_recent_topics`）。
+    - 生成プロンプトには直近の自発発言（`PROACTIVE_RECENT_TOPICS_LIMIT` 既定 `10` 件）の短い話題レベル要約一覧（`【既に話した話題（再生成の回避）】`）を渡し、背景文脈・回避話題ブロックを新規素材ブロック（`[内部素材]` 等）より前に配置して直前発言への誤返信や矛盾指示を防ぐこと。また `_build_proactive_channel_context_block` で `role="assistant"` かつ `name` 欠損のターンを `"User:"` と誤表記しないこと。
+    - 重複棄却（`duplicate` / `discussed_topic`）後のリトライでは同じ種を使わず、使用記録を更新したうえで別の未試行種へ差し替え、差し替え先が無い場合は追加生成せず見送ること。既存の重複判定条件・投稿頻度設定・`config_*.py` は変更しないこと。
+26. **内省 beliefs の既存概念注入と新材料なし間引きバックオフ（§213）**:
+    - `reflection.py` の `_run_reflection_once_impl` はターゲットごとに `_list_existing_reflections_for_prompt`（上限 `REFLECTION_EXISTING_BELIEFS_LIMIT`、既定 20、fail-open）で既存 beliefs を取得して `build_reflection_prompt(..., existing_beliefs=...)` へ渡すこと。
+    - `reflection_backoff.py` の `ReflectionMaterialTracker` / `extract_material_keys`（ゲート `REFLECTION_NO_NEW_MATERIAL_BACKOFF_ENABLED`、既定 `True`）を `reflection.py` にインスタンス単位で配線し、前回正常完了（保存0件を含む）以降に新しい記憶が増えていないターゲットは LLM を呼ばずに間引き、INFO ログ `[REFLECTION_BACKOFF] skip target with no new material: ...` を出力すること（§176 の失敗バックオフは維持）。
 
 ---
 

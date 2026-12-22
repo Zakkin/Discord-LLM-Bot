@@ -35,16 +35,24 @@ from front.hutaba.monitor.img2chan_posting_parts.quote_mode import (
 from front.hutaba.monitor.img2chan_posting_parts.terms_and_media import (
     _has_hutaba_unsupported_media,
 )
-from front.hutaba.monitor.img2chan_posting_parts.text_guards import (
-    _build_hutaba_post_emotion_reason,
-)
-
 if _HOOKS_AVAILABLE:
     from front.hutaba.monitor.img2chan_posting_parts.deps import (
         HookContext,
         POST_PRE_SEND,
         run_hooks,
     )
+
+_HUTABA_EMOTION_SCORE_KEYS: tuple[str, ...] = (
+    "joy",
+    "anticipation",
+    "surprise",
+    "trust",
+    "sadness",
+    "anger",
+    "fear",
+    "disgust",
+)
+_HUTABA_VALID_EMOTIONS: frozenset[str] = frozenset((*_HUTABA_EMOTION_SCORE_KEYS, "neutral"))
 
 
 class _Img2chanExecutionMixin(_Img2chanPostingBase):
@@ -164,25 +172,14 @@ class _Img2chanExecutionMixin(_Img2chanPostingBase):
         elif not raw_reason.endswith("。"):
             raw_reason = raw_reason.rstrip("！!？?") + "。"
 
-        valid_emotions = {
-            "joy",
-            "anticipation",
-            "surprise",
-            "trust",
-            "sadness",
-            "anger",
-            "fear",
-            "disgust",
-            "neutral",
-        }
-        dom = str(payload.get("dominant_emotion") or "joy").strip().lower()
-        if dom not in valid_emotions:
-            dom = "joy"
+        dom = str(payload.get("dominant_emotion") or "neutral").strip().lower()
+        if dom not in _HUTABA_VALID_EMOTIONS:
+            dom = "neutral"
 
         raw_scores = payload.get("scores")
         clean_scores: dict[str, float] = {}
         if isinstance(raw_scores, dict):
-            for k in ("joy", "anticipation", "surprise", "trust", "sadness", "anger", "fear", "disgust"):
+            for k in _HUTABA_EMOTION_SCORE_KEYS:
                 val = raw_scores.get(k)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     clean_scores[k] = max(0.0, min(1.0, round(float(val), 4)))
@@ -570,87 +567,84 @@ class _Img2chanExecutionMixin(_Img2chanPostingBase):
 
         if bool(result.get("success")):
             try:
-                llm_emotion = await self._generate_hutaba_post_emotion_via_llm(
-                    url=url,
-                    thread=thread,
-                    comment=comment,
-                    target_reply=effective_target_reply,
-                )
+                try:
+                    llm_emotion = await self._generate_hutaba_post_emotion_via_llm(
+                        url=url,
+                        thread=thread,
+                        comment=comment,
+                        target_reply=effective_target_reply,
+                    )
+                except Exception as emo_e:
+                    log.warning("[hutaba] 書き込み後感情のLLM評価呼び出しで例外: %r", emo_e)
+                    llm_emotion = None
+
+                emotion_updated = False
                 emotion_state = getattr(self, "emotion_state", None)
                 if emotion_state is not None and hasattr(emotion_state, "scores") and isinstance(emotion_state.scores, dict):
-                    scores = emotion_state.scores
-                    for k in list(scores.keys()):
-                        scores[k] = round(float(scores.get(k, 0.0) or 0.0) * 0.75, 4)
-
                     if isinstance(llm_emotion, dict):
+                        scores = emotion_state.scores
+                        for k in list(scores.keys()):
+                            scores[k] = round(float(scores.get(k, 0.0) or 0.0) * 0.75, 4)
+
                         llm_scores = llm_emotion.get("scores")
                         if isinstance(llm_scores, dict) and llm_scores:
                             for k, v in llm_scores.items():
-                                if k in scores or k in ("joy", "anticipation", "surprise", "trust", "sadness", "anger", "fear", "disgust"):
+                                if k in scores or k in _HUTABA_EMOTION_SCORE_KEYS:
                                     scores[k] = min(1.0, round(float(scores.get(k, 0.0) or 0.0) + float(v) * 0.5, 4))
-                        dom_llm = str(llm_emotion.get("dominant_emotion") or "joy")
+                        raw_dom_llm = str(llm_emotion.get("dominant_emotion") or "").strip().lower()
+                        dom_llm = raw_dom_llm if raw_dom_llm in _HUTABA_VALID_EMOTIONS else "neutral"
                         if dom_llm != "neutral":
                             scores[dom_llm] = max(float(scores.get(dom_llm, 0.0) or 0.0), 0.35)
                         dominant = max(scores.items(), key=lambda x: float(x[1]))[0] if scores else dom_llm
                         if float(scores.get(dominant, 0.0) or 0.0) < 0.25:
                             dominant = "neutral"
                         emotion_state.dominant_emotion = dominant
-                        emotion_state.reason = str(llm_emotion["reason"])
+                        llm_reason = str(llm_emotion.get("reason") or "").strip()
+                        if llm_reason:
+                            emotion_state.reason = llm_reason
                         log.info("[hutaba] 書き込み後感情をLLMで更新: dominant=%s", dominant)
-                    else:
-                        scores["joy"] = min(1.0, round(float(scores.get("joy", 0.0) or 0.0) + 0.30, 4))
-                        if "anticipation" in scores:
-                            scores["anticipation"] = min(1.0, round(float(scores.get("anticipation", 0.0) or 0.0) + 0.20, 4))
-                        elif "fun" in scores:
-                            scores["fun"] = min(1.0, round(float(scores.get("fun", 0.0) or 0.0) + 0.20, 4))
-                        dominant = max(scores.items(), key=lambda x: float(x[1]))[0] if scores else "joy"
-                        if float(scores.get(dominant, 0.0) or 0.0) < 0.25:
-                            dominant = "neutral"
-                        emotion_state.dominant_emotion = dominant
-                        emotion_state.reason = _build_hutaba_post_emotion_reason(
-                            thread,
-                            comment,
-                            target_reply=effective_target_reply,
-                            dominant_emotion=dominant,
-                            url=url,
-                        )
 
-                    recompute_fn = getattr(self, "_recompute_composite_indices", None)
-                    if callable(recompute_fn):
-                        with contextlib.suppress(Exception):
-                            recompute_fn()
-                    save_fn = getattr(self, "_save_emotion_state", None)
-                    if callable(save_fn):
-                        save_fn()
+                        recompute_fn = getattr(self, "_recompute_composite_indices", None)
+                        if callable(recompute_fn):
+                            with contextlib.suppress(Exception):
+                                recompute_fn()
+                        save_fn = getattr(self, "_save_emotion_state", None)
+                        if callable(save_fn):
+                            save_fn()
+                        emotion_updated = True
+                    else:
+                        log.info(
+                            "[hutaba] 書き込み後感情のLLM評価が得られなかったため感情状態を保持: url=%s",
+                            url,
+                        )
                 else:
                     update_emotion = getattr(self, "_update_emotion_state", None)
-                    fallback_reason = (
-                        str(llm_emotion["reason"])
-                        if isinstance(llm_emotion, dict) and llm_emotion.get("reason")
-                        else _build_hutaba_post_emotion_reason(
-                            thread,
-                            comment,
-                            target_reply=effective_target_reply,
-                            dominant_emotion="joy",
-                            url=url,
+                    has_llm_scores = (
+                        isinstance(llm_emotion, dict)
+                        and isinstance(llm_emotion.get("scores"), dict)
+                        and bool(llm_emotion["scores"])
+                    )
+                    if not has_llm_scores:
+                        log.info(
+                            "[hutaba] 書き込み後感情のLLM評価が得られなかったため感情状態を保持: url=%s",
+                            url,
                         )
-                    )
-                    changes_dict = (
-                        dict(llm_emotion["scores"])
-                        if isinstance(llm_emotion, dict) and isinstance(llm_emotion.get("scores"), dict) and llm_emotion["scores"]
-                        else {"joy": 0.3, "fun": 0.2}
-                    )
-                    if callable(update_emotion):
+                    elif callable(update_emotion):
+                        assert isinstance(llm_emotion, dict)
+                        changes_dict = dict(llm_emotion["scores"])
+                        llm_reason = str(llm_emotion.get("reason") or "").strip()
+                        update_kwargs: dict[str, Any] = {"changes": changes_dict}
+                        if llm_reason:
+                            update_kwargs["reason"] = llm_reason
                         try:
-                            await update_emotion(
-                                changes=changes_dict,
-                                reason=fallback_reason,
-                            )
+                            await update_emotion(**update_kwargs)
+                            emotion_updated = True
                         except TypeError:
                             pass
-                sync_presence = getattr(self, "_sync_emotion_presence", None)
-                if callable(sync_presence):
-                    await sync_presence(force=True)
+                if emotion_updated:
+                    sync_presence = getattr(self, "_sync_emotion_presence", None)
+                    if callable(sync_presence):
+                        await sync_presence(force=True)
             except Exception as e:
                 log.debug("[hutaba] 投稿成功時の感情更新をスキップ: %s", e)
         else:

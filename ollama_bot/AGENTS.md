@@ -40,8 +40,9 @@
    - ペイロードログ（`ollama ... payload`）では `images` の base64 本文を残さず、形式・文字数・SHA-256 先頭16桁のプレースホルダへ置換する。ペイロード全体の `sha256` は置換前の原文から計算し、送信ペイロード本体は変更しない。
    - OpenAI互換経路（`use_openai`）の応答解釈では、`thinking` を含む結果変数を分岐前に必ず初期化し、非ストリーム応答では `thinking` / `reasoning_content` の双方から思考テキストを拾うこと。
    - ストリーミング解釈は SSE のコメント行・接頭辞の空白有無・ペイロードでない行に対して耐性を持たせ、ペイロードでない行では生成全体を落とさないこと。
-   - OpenAI 互換経路（`OLLAMA_USE_OPENAI_API`）では、ペイロードの `think`（`bool` のときのみ）を `chat_template_kwargs.enable_thinking` へ変換して送信し、llama.cpp 側でも思考のオン/オフが Ollama 経路と同等に効くようにする。`think` 未指定時は付与せずサーバー既定に従う。
+   - OpenAI 互換経路（`OLLAMA_USE_OPENAI_API`）では、ペイロードの `think`（`bool` のときのみ）を `chat_template_kwargs` 内の 3 キー併送（`enable_thinking`: `think` の真偽値（Qwen3 / Qwen3.5 向け）、`reasoning_effort` および `reasoning_strength`: `think=True` で `"xhigh"`・`think=False` で `"low"`（Muse-Glimmer 1.5 / 1.0 系向け））へ変換して送信し、モデル判定や分岐なしに両系統で思考の深さ／最小化制御が効くようにする（リクエスト直下の `reasoning_effort` フィールドは使用しない）。`think` 未指定（キーなし・`None`）時は `chat_template_kwargs` を付与せずサーバー既定に従う。Ollama ネイティブ経路（`/api/chat`）は従来どおり `think` をそのまま送信する（§217）。
    - HTTP エラーログおよび decode 失敗・タイムアウトのログには、呼び出し帰属を特定するため model / endpoint / stream / payload sha256（呼び出し側ペイロードログと同一の算出方法）を含めること。
+   - **Vision キャプション送信前の縮小再エンコード＆本文予算チェック（§209、`common/vision_caption.py`）**: `_describe_single_image_b64` および `describe_images_b64` の送信直前に、まず Pillow による縮小再エンコード `_downscale_image_b64`（`VISION_DOWNSCALE_MAX_EDGE` 既定 `1280`、`VISION_DOWNSCALE_JPEG_QUALITY` 既定 `80`。長辺超過時のみ縮小、拡大防止・デコード失敗時・Pillow 未導入時は元文字列をそのまま返す）を実行し、次に `VISION_MAX_REQUEST_BODY_BYTES`（既定 `950,000`、余白 2,048 バイト込み）で本文予算を検証する。単一画像超過時は送信せず WARNING を出して空文字を返し、複数画像超過時は末尾から落として WARNING を出す（全落とし時は未送信）。`config_*.py` や `num_ctx` エスカレーション・VRAM 解放フローは変更しないこと。
 3. **感情状態・関係値シミュレーション（`emotion/`, `ollama_chat_relationships.py`）**:
    - 8基本感情（Plutchikモデル）および複合指標（tension/mood）の算出・更新。
    - 2フェーズ感情更新（Phase 1: 即時ヒューリスティック、Phase 2: バックグラウンドLLM採点）。

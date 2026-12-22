@@ -6,6 +6,7 @@ import contextlib
 import logging
 import re
 from typing import Any, TYPE_CHECKING
+from urllib.parse import urlparse
 
 import discord
 from discord import app_commands
@@ -14,7 +15,10 @@ from discord.ext import commands
 from ollama_bot.common.config_helpers import cfg, cfg_int
 from front.discord.common.discord_helpers import channel_id
 from ollama_bot.common.http_session import get_shared_http_session
-from harness.agent.tool_registry.web_research import search_web_entries_unified
+from harness.agent.tool_registry.web_research import (
+    research_dispatch,
+    search_web_entries_unified,
+)
 from ollama_bot.common.ollama_helpers import call_ollama_json
 from harness.agent.tool_registry.singing_helpers import (
     compute_phrase_delay,
@@ -121,6 +125,148 @@ def _generate_singing_search_queries(song_title: str) -> list[str]:
     return unique_queries
 
 
+_MIN_BROWSER_LYRICS_LINES = 3
+
+
+class _BrowserEscalationBudget:
+    """歌唱1リクエストあたりのブラウザ格上げ呼び出し回数を管理する共有カウンタ。"""
+
+    def __init__(self, limit: int = 1) -> None:
+        self.limit = max(0, int(limit))
+        self.used = 0
+
+    def can_use(self) -> bool:
+        return self.used < self.limit
+
+    async def fetch_text(self, url: str) -> str:
+        if not self.can_use():
+            return ""
+        target_url = str(url or "").strip()
+        if not target_url:
+            return ""
+        self.used += 1
+        return await _fetch_page_text_via_browser(target_url)
+
+
+async def _fetch_page_text_via_browser(url: str) -> str:
+    """research_dispatch(mode="browser_read_url") で対象URLの本文テキストを取得する。"""
+    target_url = str(url or "").strip()
+    if not target_url:
+        return ""
+    try:
+        result = await research_dispatch(target_url, mode="browser_read_url")
+    except Exception as e:
+        log.warning("[sing] browser_read_url failed for %s: %r", target_url, e)
+        return ""
+    if not isinstance(result, dict):
+        return ""
+
+    sources = result.get("sources")
+    if isinstance(sources, list):
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            if str(src.get("source_type") or "").strip().lower() == "browser":
+                text = str(src.get("content_text") or "").strip()
+                if text:
+                    return text
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            text = str(src.get("content_text") or "").strip()
+            if text:
+                return text
+
+    top_content = str(result.get("content_text") or "").strip()
+    if top_content:
+        return top_content
+    return ""
+
+
+def _extract_lyrics_lines_from_browser_text(page_text: str) -> list[str]:
+    """ブラウザ取得本文を行分割し、既存サニタイザで妥当な歌詞行のみ抽出する。"""
+    raw_text = str(page_text or "").strip()
+    if not raw_text:
+        return []
+    raw_lines = [
+        line.strip()
+        for line in raw_text.splitlines()
+        if line.strip() and not is_dummy_lyrics_line(line.strip())
+    ]
+    cleaned = sanitize_lyrics_lines(raw_lines)
+    filtered = [line for line in cleaned if not is_dummy_lyrics_line(line)]
+    if len(filtered) < _MIN_BROWSER_LYRICS_LINES:
+        return []
+    return filtered
+
+
+async def _try_browser_lyrics_escalation(
+    url: str,
+    browser_budget: _BrowserEscalationBudget,
+) -> list[str]:
+    """残枠がある場合のみブラウザでページ本文を読み、採用可能な歌詞行を返す。"""
+    if not browser_budget.can_use():
+        return []
+    target_url = str(url or "").strip()
+    if not target_url:
+        return []
+    page_text = await browser_budget.fetch_text(target_url)
+    lines = _extract_lyrics_lines_from_browser_text(page_text)
+    log.info("[sing] lyrics via browser escalation: url=%s lines=%d", target_url, len(lines))
+    return lines
+
+
+_MUSESCORE_NON_SONG_PATH_PREFIXES = (
+    "/sheetmusic",
+    "/hub",
+    "/explore",
+    "/courses",
+    "/pro",
+    "/login",
+    "/signup",
+    "/search",
+)
+
+
+def _is_musescore_song_page_url(url: str) -> bool:
+    """URL が musescore.com の曲・スコアページかどうかを判定する。"""
+    try:
+        parsed = urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host != "musescore.com" and not host.endswith(".musescore.com"):
+        return False
+    lowered = (parsed.path or "").strip().lower()
+    if not lowered or lowered == "/":
+        return False
+    if any(lowered == p or lowered.startswith(f"{p}/") for p in _MUSESCORE_NON_SONG_PATH_PREFIXES):
+        return False
+    if re.fullmatch(r"/user/[^/]+/?", lowered):
+        return False
+    return "/scores/" in lowered or "/score/" in lowered or "/song/" in lowered
+
+
+def _extract_musescore_song_url(entry: dict[str, Any]) -> str:
+    """検索結果エントリから musescore.com の曲ページ URL を1件抽出する。"""
+    candidates: list[str] = []
+    href = str(entry.get("href") or "").strip()
+    if href:
+        candidates.append(href)
+    title = str(entry.get("title") or "")
+    body = str(entry.get("body") or "")
+    for matched in re.findall(r'https?://[^\s"\'<>]+', f"{title} {body}"):
+        cleaned = matched.rstrip(".,);]")
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+    for cand in candidates:
+        if _is_musescore_song_page_url(cand):
+            return cand
+    return ""
+
+
 class OllamaChatSingMixin(_SingMixinBase):
     """歌唱機能を提供するMixinクラス。"""
 
@@ -187,10 +333,17 @@ class OllamaChatSingMixin(_SingMixinBase):
             return True
         return False
 
-    async def _fetch_uta_net_lyrics(self, song_title: str) -> list[str]:
+    async def _fetch_uta_net_lyrics(
+        self,
+        song_title: str,
+        *,
+        browser_budget: _BrowserEscalationBudget | None = None,
+    ) -> list[str]:
         """歌ネット（uta-net.com）、うたてん（utaten.com）、J-Lyric等から曲名一致を確認して歌詞を直接取得する。"""
         import aiohttp
         from urllib.parse import quote_plus
+
+        budget = browser_budget if browser_budget is not None else _BrowserEscalationBudget(limit=1)
 
         headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -233,6 +386,9 @@ class OllamaChatSingMixin(_SingMixinBase):
                                         return lyrics
                         except Exception as e:
                             log.warning("Uta-Net song page fetch failed for %s: %r", song_url, e)
+                        escalated = await _try_browser_lyrics_escalation(song_url, budget)
+                        if escalated:
+                            return escalated
 
             # 2. うたてん (utaten.com) 直接検索
             for st in search_titles:
@@ -261,6 +417,9 @@ class OllamaChatSingMixin(_SingMixinBase):
                                         return lyrics
                         except Exception as e:
                             log.warning("Utaten song page fetch failed for %s: %r", song_url, e)
+                        escalated = await _try_browser_lyrics_escalation(song_url, budget)
+                        if escalated:
+                            return escalated
 
             # 3. J-Lyric (j-lyric.net) 直接検索
             for st in search_titles:
@@ -289,6 +448,9 @@ class OllamaChatSingMixin(_SingMixinBase):
                                         return lyrics
                         except Exception as e:
                             log.warning("J-Lyric song page fetch failed for %s: %r", song_url, e)
+                        escalated = await _try_browser_lyrics_escalation(song_url, budget)
+                        if escalated:
+                            return escalated
 
             # 4. サイト内直接検索で見つからない場合、Chrome MCP統合Web検索（Wiki, ニコニコ大百科, ブログ, 歌詞サイト等すべて対象）
             queries = _generate_singing_search_queries(song_title)
@@ -341,12 +503,21 @@ class OllamaChatSingMixin(_SingMixinBase):
                                         return lyrics
                         except Exception as e:
                             log.warning("web page scrape failed for %s: %r", song_url, e)
+                        escalated = await _try_browser_lyrics_escalation(song_url, budget)
+                        if escalated:
+                            return escalated
         except Exception as e:
             log.warning("lyrics direct scraping failed: %r", e)
         return []
 
-    async def _fetch_musescore_tempo(self, song_title: str) -> float | None:
+    async def _fetch_musescore_tempo(
+        self,
+        song_title: str,
+        *,
+        browser_budget: _BrowserEscalationBudget | None = None,
+    ) -> float | None:
         """MuseScore（musescore.com）から曲名一致を確認してテンポ（BPM）を取得する。"""
+        budget = browser_budget if browser_budget is not None else _BrowserEscalationBudget(limit=1)
         base_title = extract_base_song_title(song_title)
         search_titles: list[str] = [song_title]
         if base_title and base_title != song_title:
@@ -372,6 +543,20 @@ class OllamaChatSingMixin(_SingMixinBase):
                     if not is_matching_song_title(song_title, title) and not is_matching_song_title(song_title, body):
                         continue
 
+                    musescore_url = _extract_musescore_song_url(entry)
+                    if musescore_url and budget.can_use():
+                        page_text = await budget.fetch_text(musescore_url)
+                        if page_text:
+                            page_tempo = parse_musescore_tempo(page_text)
+                            if page_tempo is not None:
+                                log.info(
+                                    "found matched MuseScore BPM=%.1f for song=%r via browser page %s",
+                                    page_tempo,
+                                    song_title,
+                                    musescore_url,
+                                )
+                                return page_tempo
+
                     tempo = parse_musescore_tempo(f"{title} {body}")
                     if tempo is not None:
                         log.info("found matched MuseScore BPM=%.1f for song=%r from %r", tempo, song_title, title)
@@ -382,11 +567,13 @@ class OllamaChatSingMixin(_SingMixinBase):
 
     async def _fetch_lyrics_with_search_and_llm(self, song_title: str) -> tuple[list[str], float | None]:
         """Web検索・歌ネット・MuseScore・LLM推論を組み合わせて歌詞とテンポを取得する。"""
+        browser_budget = _BrowserEscalationBudget(limit=1)
+
         # 1. 歌詞サイトからの直接スクレイピングを最優先で試行（曲名一致確認つき）
-        uta_net_lyrics = await self._fetch_uta_net_lyrics(song_title)
-        bpm = await self._fetch_musescore_tempo(song_title)
+        uta_net_lyrics = await self._fetch_uta_net_lyrics(song_title, browser_budget=browser_budget)
 
         if uta_net_lyrics:
+            bpm = await self._fetch_musescore_tempo(song_title, browser_budget=browser_budget)
             log.info("[_fetch_lyrics_with_search_and_llm] obtained %d lines directly from lyrics sites for %r", len(uta_net_lyrics), song_title)
             return uta_net_lyrics, bpm
 
@@ -453,11 +640,18 @@ class OllamaChatSingMixin(_SingMixinBase):
                                         song_url,
                                         song_title,
                                     )
+                                    bpm = await self._fetch_musescore_tempo(song_title, browser_budget=browser_budget)
                                     return direct_lyrics, bpm
                     except Exception as e:
                         log.debug("direct url scrape failed for %s: %r", song_url, e)
+                    escalated = await _try_browser_lyrics_escalation(song_url, browser_budget)
+                    if escalated:
+                        bpm = await self._fetch_musescore_tempo(song_title, browser_budget=browser_budget)
+                        return escalated, bpm
             except Exception as e:
                 log.warning("direct url scraping phase failed: %r", e)
+
+        bpm = await self._fetch_musescore_tempo(song_title, browser_budget=browser_budget)
 
         system_prompt = (
             "あなたは歌の歌詞を正確に思い出すアシスタントです。指定された曲が実在し、歌詞を知っている場合のみ、正確な歌詞の1番（またはサビを含む主要部分）を行ごとに抽出してください。\n"

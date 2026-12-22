@@ -33,6 +33,13 @@ from ollama_bot.common.ollama_helpers import (
     sanitize_generated_reply,
     truncate_text,
 )
+from .proactive_parts.seed_cooldown import (
+    DEFAULT_PROACTIVE_SEED_COOLDOWN_SEC,
+    get_proactive_seed_usage,
+    make_monologue_memory_seed_id,
+    record_proactive_seed_usage,
+    select_seeds_with_cooldown,
+)
 
 log = logging.getLogger("harness.agent.orchestrator.monologue")
 
@@ -341,7 +348,7 @@ class AgentMonologueMixin(_AgentMonologueBase):
         if not items:
             return ""
 
-        candidates: list[str] = []
+        candidate_pairs: list[tuple[str, str]] = []
         for item in items:
             # BAN-114: 自身の独白・思考・知識メモリを除外（自己増殖ループ防止）
             if item.get("memory_type") in ("agent_thought", "agent_knowledge"):
@@ -359,18 +366,52 @@ class AgentMonologueMixin(_AgentMonologueBase):
 
             if len(item_text) > 160:
                 item_text = item_text[:160]
-            candidates.append(item_text)
+            sid = make_monologue_memory_seed_id(item)
+            if sid:
+                candidate_pairs.append((sid, item_text))
+        if not candidate_pairs:
+            return ""
+
+        cooldown_sec = max(cfg_float("PROACTIVE_SEED_COOLDOWN_SEC", DEFAULT_PROACTIVE_SEED_COOLDOWN_SEC), 0.0)
+        selected_pairs, _ = select_seeds_with_cooldown(
+            candidate_pairs,
+            get_proactive_seed_usage(self),
+            now=time.time(),
+            cooldown_sec=cooldown_sec,
+            limit=8,
+        )
+        candidates = [text for _, text in selected_pairs]
         if not candidates:
             return ""
 
-        prompt = "\n".join([
+        recent_topics: list[str] = []
+        emotion_lock = getattr(self, "_emotion_lock", None)
+        if emotion_lock is not None and hasattr(emotion_lock, "__aenter__"):
+            async with emotion_lock:
+                hint = str(getattr(self.emotion_state, "recent_topic_hint", "") or "").strip()
+                if hint:
+                    recent_topics.append(hint)
+        else:
+            hint = str(getattr(getattr(self, "emotion_state", None), "recent_topic_hint", "") or "").strip()
+            if hint:
+                recent_topics.append(hint)
+        hist = getattr(self, "_recent_monologue_topics", None)
+        if isinstance(hist, (list, deque)):
+            recent_topics.extend(str(t).strip() for t in hist if str(t or "").strip())
+
+        prompt_lines = [
             "以下は最近の記憶の断片です。",
             "この中から『あとで軽く考えたり調べたりすると面白そうな題材』を1つだけ短く選んでください。",
             "必ず記憶断片に含まれる語句だけを使い、新しい事実を追加しないでください。",
             'JSONだけで {"topic":"短い題材"} の形で返してください。',
-            "",
-            *[f"- {c}" for c in candidates[:8]],
-        ])
+        ]
+        if recent_topics:
+            prompt_lines.append("")
+            prompt_lines.append("【既に話した話題（避ける題材）】")
+            prompt_lines.extend(f"- {rt[:40]}" for rt in recent_topics[-10:])
+        prompt_lines.append("")
+        prompt_lines.extend(f"- {c}" for c in candidates[:8])
+        prompt = "\n".join(prompt_lines)
         try:
             result = await call_ollama_json(
                 prompt,
@@ -388,16 +429,11 @@ class AgentMonologueMixin(_AgentMonologueBase):
                 log.warning("agent curiosity topic rejected: reason=%s raw=%r", reject_reason, raw_topic)
                 return ""
 
-            # BAN-114: 過去に独白済みのトピックとの重複を排除
-            recent_topics: list[str] = []
-            async with self._emotion_lock:
-                hint = str(self.emotion_state.recent_topic_hint or "").strip()
-                if hint:
-                    recent_topics.append(hint)
-            hist = getattr(self, "_recent_monologue_topics", None)
-            if isinstance(hist, (list, deque)):
-                recent_topics.extend(list(hist))
+            matched_sids = [sid for sid, text in selected_pairs if _topic_matches_memory(topic, [text])]
+            if matched_sids:
+                record_proactive_seed_usage(self, matched_sids, now=time.time())
 
+            # BAN-114: 過去に独白済みのトピックとの重複を排除
             if any(_topic_compare_key(topic) == _topic_compare_key(rt) for rt in recent_topics):
                 log.warning("agent curiosity topic rejected as duplicate of recent monologue topics: %r", topic)
                 return ""

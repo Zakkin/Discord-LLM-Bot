@@ -19,9 +19,14 @@ from .reflection import (
     build_deep_reflection_prompt,
     build_reflection_memory_lines,
     build_reflection_prompt,
+    choose_aggregated_belief_text,
+    extract_reflection_belief_subject,
+    format_existing_beliefs_for_prompt,
     is_reflection_belief_valid,
+    is_same_reflection_subject,
     merge_reflection_rows,
     normalize_reflection_belief,
+    normalize_reflection_concept,
 )
 from .retriever import get_relevant_memories
 from .store import MemoryStore
@@ -120,8 +125,13 @@ __all__ = [
     "build_reflection_prompt",
     "build_deep_reflection_prompt",
     "build_reflection_memory_lines",
+    "choose_aggregated_belief_text",
+    "extract_reflection_belief_subject",
+    "format_existing_beliefs_for_prompt",
     "is_reflection_belief_valid",
+    "is_same_reflection_subject",
     "merge_reflection_rows",
+    "normalize_reflection_concept",
     # Schemas & Types
     "MEMORY_EXTRACTION_SCHEMA",
     "SUMMARY_SCHEMA",

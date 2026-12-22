@@ -744,6 +744,23 @@ class _MemoryStoreBase:
             ON harness_replay_cases(persona, scope, label, created_at DESC)
             """)
 
+            await cur.execute("""
+            CREATE TABLE IF NOT EXISTS memory_extraction_markers (
+                persona TEXT NOT NULL,
+                utterance_key TEXT NOT NULL,
+                guild_id INTEGER,
+                channel_id INTEGER,
+                user_id INTEGER,
+                stored_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (persona, utterance_key)
+            )
+            """)
+            await cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_memory_extraction_markers_persona_created
+            ON memory_extraction_markers(persona, created_at DESC)
+            """)
+
             await conn.commit()
         finally:
             await conn.close()

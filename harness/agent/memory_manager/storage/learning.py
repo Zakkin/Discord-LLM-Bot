@@ -9,6 +9,11 @@ import logging
 from typing import Any, TYPE_CHECKING
 
 from ..compat import json_dumps, utcnow_iso
+from ..reflection import (
+    choose_aggregated_belief_text,
+    is_same_reflection_subject,
+    normalize_reflection_concept,
+)
 from .base import _MemoryStoreBase
 from lib.db_utils import fetch_all_dicts, fetch_one_dict
 
@@ -356,42 +361,83 @@ class _MemoryLearningMixin(_MemoryMixinBase):
         source_window_start = str(source_window_start or "").strip() or None
         source_window_end = str(source_window_end or "").strip() or None
 
+        norm_concept = normalize_reflection_concept(concept)
         async with self._cursor(commit=True) as cur:
             await cur.execute("""
-                SELECT id, importance_score, evidence_count
+                SELECT id, concept, belief, importance_score, evidence_count
                 FROM reflections
                 WHERE persona = ?
                   AND COALESCE(guild_id, -1) = COALESCE(?, -1)
                   AND COALESCE(channel_id, -1) = COALESCE(?, -1)
                   AND subject_kind = ?
                   AND subject_key = ?
-                  AND concept = ?
-                  AND belief = ?
-                LIMIT 1
+                ORDER BY evidence_count DESC, importance_score DESC, created_at DESC
             """, (
                 persona, guild_id, channel_id,
-                subject_kind, subject_key, concept, belief,
+                subject_kind, subject_key,
             ))
-            row = await cur.fetchone()
+            existing_rows = await cur.fetchall()
 
-            if row:
+            matched_row: Any = None
+            for cand in existing_rows:
+                cand_concept = str(cand["concept"] or "")
+                cand_belief = str(cand["belief"] or "")
+                if cand_concept == concept and cand_belief == belief:
+                    matched_row = cand
+                    break
+            if matched_row is None and norm_concept:
+                for cand in existing_rows:
+                    cand_concept = str(cand["concept"] or "")
+                    cand_belief = str(cand["belief"] or "")
+                    if normalize_reflection_concept(cand_concept) != norm_concept:
+                        continue
+                    if is_same_reflection_subject(
+                        cand_belief,
+                        belief,
+                        subject_kind=subject_kind,
+                        subject_key=subject_key,
+                    ):
+                        matched_row = cand
+                        break
+
+            if matched_row is not None:
+                old_evidence = max(0, int(matched_row["evidence_count"] or 0))
+                added_evidence = max(1, evidence_count)
+                new_evidence = old_evidence + added_evidence
+                old_belief = str(matched_row["belief"] or "")
+                chosen_belief = choose_aggregated_belief_text(old_belief, belief)
                 await cur.execute("""
                     UPDATE reflections
-                    SET importance_score = ?,
+                    SET belief = ?,
+                        importance_score = ?,
                         evidence_count = ?,
                         source_window_start = COALESCE(?, source_window_start),
                         source_window_end = COALESCE(?, source_window_end),
                         created_at = ?
                     WHERE id = ?
                 """, (
-                    max(importance_score, float(row["importance_score"])),
-                    max(evidence_count, int(row["evidence_count"])),
+                    chosen_belief,
+                    max(importance_score, float(matched_row["importance_score"])),
+                    new_evidence,
                     source_window_start,
                     source_window_end,
                     now,
-                    row["id"],
+                    matched_row["id"],
                 ))
-                return int(row["id"])
+                log.info(
+                    "[reflection] aggregated belief into existing record: id=%d persona=%s scope=%s:%s concept=%r existing_concept=%r evidence_count=%d->%d (+%d) belief_updated=%s",
+                    int(matched_row["id"]),
+                    persona,
+                    subject_kind,
+                    subject_key,
+                    concept,
+                    str(matched_row["concept"] or ""),
+                    old_evidence,
+                    new_evidence,
+                    added_evidence,
+                    chosen_belief != old_belief,
+                )
+                return int(matched_row["id"])
 
             await cur.execute("""
                 INSERT INTO reflections (

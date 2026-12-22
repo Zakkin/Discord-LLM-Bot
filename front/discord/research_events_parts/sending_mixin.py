@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
 import discord
@@ -30,7 +31,18 @@ from harness.agent.tool_registry.umigame_helpers import (
 )
 from ollama_bot.common.config_helpers import cfg, cfg_bool, cfg_float, cfg_primary_channel_id
 from ollama_bot.ollama_chat_.ollama_chat_types import MessageRuntime, ReplyModelTimeoutError
-from front.discord.turn_budget import record_turn_budget_skip, turn_budget_exceeded
+from front.discord.force_next_reply import (
+    consume_force_next_reply_on_sent,
+    record_force_next_reply_failure_reason,
+    release_force_next_reply_inflight,
+)
+from front.discord.turn_budget import (
+    format_turn_budget_breakdown,
+    record_turn_budget_call,
+    record_turn_budget_skip,
+    turn_budget_call_scope,
+    turn_budget_exceeded,
+)
 from front.discord.research_events_parts.base import _ResearchPartsBase, report_error
 from front.discord.research_events_parts.retry_prompts import (
     _extract_speaker_from_context_line,
@@ -161,6 +173,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
     ) -> None:
         resolved_runtime = runtime or await self._get_or_build_runtime(message)
         if resolved_runtime is None:
+            release_force_next_reply_inflight(self, channel_id(message), message, reason="runtime_none")
             return
 
         cid = channel_id(message)
@@ -178,18 +191,23 @@ class _ResearchSendingMixin(_ResearchPartsBase):
         if getattr(resolved_runtime, "is_twenty_doors_reply", False):
             handled = await self._handle_active_20doors_message(message, resolved_runtime)
             if handled:
+                release_force_next_reply_inflight(self, cid, message, reason="active_20doors_handled")
                 return
 
         if umigame_running:
             if not getattr(resolved_runtime, "is_umigame_reply", False):
+                release_force_next_reply_inflight(self, cid, message, reason="active_umigame_unrelated")
                 return
             handled = await self._handle_active_umigame_message(message, resolved_runtime)
             if handled:
+                release_force_next_reply_inflight(self, cid, message, reason="active_umigame_handled")
                 return
         else:
             if await self._handle_time(message, resolved_runtime, is_direct=is_direct):
+                release_force_next_reply_inflight(self, cid, message, reason="time_reply_not_sent")
                 return
             if await self._handle_weather(message, resolved_runtime, is_direct=is_direct):
+                release_force_next_reply_inflight(self, cid, message, reason="weather_reply_not_sent")
                 return
 
         pre_last_assistant_text = await _find_last_assistant_message_text(
@@ -199,12 +217,16 @@ class _ResearchSendingMixin(_ResearchPartsBase):
         )
         research_decision = dict(getattr(resolved_runtime, "reply_research_decision", {}) or {})
         needs_research = self._should_use_research_reply(research_decision)
-        flow = await _check_context_flow(
-            message,
-            resolved_runtime.context_lines,
-            latest_user_text=resolved_runtime.effective_user_text,
-            last_assistant_text=pre_last_assistant_text,
-        )
+        t0_flow = time.monotonic()
+        try:
+            flow = await _check_context_flow(
+                message,
+                resolved_runtime.context_lines,
+                latest_user_text=resolved_runtime.effective_user_text,
+                last_assistant_text=pre_last_assistant_text,
+            )
+        finally:
+            record_turn_budget_call("context_flow", time.monotonic() - t0_flow)
 
         # このターンで実際に触った utility tier だけを解放し、main tier のVRAMを空ける。
         # ただし直後の事前分析（Pre-reply Analyzer）で使用される OLLAMA_MIDDLE_MODEL は
@@ -278,6 +300,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                     )
                     spontaneous_source = ""
             except ReplyModelTimeoutError as e:
+                record_force_next_reply_failure_reason(self, cid, message, "model_timeout")
                 if not should_send_timeout_fallback(
                     is_primary_channel=is_primary,
                     is_direct=is_direct,
@@ -371,6 +394,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                     images=resolved_runtime.media.images,
                     system_prompt=reply_system,
                     num_predict=num_predict_val,
+                    think=is_think,
                 )
 
             if not needs_research and not reply:
@@ -394,9 +418,13 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                         report_error("research_events.provisional_reply_fallback", e)
 
                 research_context = self._build_research_context_text(resolved_runtime)
-                research_result, _ = await self._resolve_research_with_deepdive(
-                    message, resolved_runtime, research_decision, research_context
-                )
+                t0_res = time.monotonic()
+                try:
+                    research_result, _ = await self._resolve_research_with_deepdive(
+                        message, resolved_runtime, research_decision, research_context
+                    )
+                finally:
+                    record_turn_budget_call("research_dispatch", time.monotonic() - t0_res)
                 if cid is not None:
                     self._store_channel_research_cache(cid, research_result)
 
@@ -411,6 +439,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                         research_result=research_result,
                     )
                 except ReplyModelTimeoutError as e:
+                    record_force_next_reply_failure_reason(self, cid, message, "research_model_timeout")
                     if not should_send_timeout_fallback(
                         is_primary_channel=is_primary,
                         is_direct=is_direct,
@@ -445,17 +474,21 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                 apply_retry_fn = getattr(self, "_apply_retry_guards", None)
                 if callable(apply_retry_fn):
                     if turn_budget_exceeded():
-                        log.info("[TURN_BUDGET] skipping retry_guards in contextual reaction due to exceeded turn budget")
+                        log.info(
+                            "[TURN_BUDGET] skipping retry_guards in contextual reaction due to exceeded turn budget breakdown=%s",
+                            format_turn_budget_breakdown(),
+                        )
                         record_turn_budget_skip("retry_guards")
                     else:
-                        reply = await apply_retry_fn(
-                            message,
-                            prompt=prompt,
-                            reply=reply,
-                            last_assistant_text=last_assistant_text,
-                            intent_info=intent_info,
-                            runtime=resolved_runtime,
-                        )
+                        with turn_budget_call_scope("retry_guards"):
+                            reply = await apply_retry_fn(
+                                message,
+                                prompt=prompt,
+                                reply=reply,
+                                last_assistant_text=last_assistant_text,
+                                intent_info=intent_info,
+                                runtime=resolved_runtime,
+                            )
 
             reply = self._sanitize_contextual_reply(
                 message,
@@ -476,6 +509,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                     reply,
                     getattr(message, "id", None),
                 )
+                record_force_next_reply_failure_reason(self, cid, message, "skipped_unknown_reply")
                 if provisional_message is not None:
                     with contextlib.suppress(Exception):
                         await provisional_message.delete()
@@ -717,6 +751,7 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                         cid,
                         getattr(message, "id", None),
                     )
+                    record_force_next_reply_failure_reason(self, cid, message, "send_gate_reaction_fallback")
                 else:
                     log.info(
                         "%s was dropped as stale channel=%s message_id=%s",
@@ -724,10 +759,12 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                         cid,
                         getattr(message, "id", None),
                     )
+                    record_force_next_reply_failure_reason(self, cid, message, "send_dropped")
                 if provisional_message is not None:
                     with contextlib.suppress(Exception):
                         await provisional_message.delete()
                 return
+            consume_force_next_reply_on_sent(self, cid, message)
             self._append_sent_message(sent)
             raw_runtime_asst = getattr(resolved_runtime, "assistant_text", "")
             sent_content = getattr(sent, "content", None)
@@ -795,5 +832,12 @@ class _ResearchSendingMixin(_ResearchPartsBase):
                     report_error(_bg_error_site, exc)
 
             _bg_task.add_done_callback(_on_summary_done)
+        except asyncio.CancelledError:
+            record_force_next_reply_failure_reason(self, cid, message, "cancelled")
+            raise
+        except Exception as exc:
+            record_force_next_reply_failure_reason(self, cid, message, f"exception:{type(exc).__name__}")
+            raise
         finally:
+            release_force_next_reply_inflight(self, cid, message, reason="not_sent")
             await _release_middle_model_if_needed()

@@ -1,7 +1,10 @@
 # ollama_bot/common/message_media.py
+import asyncio
 import base64
 import logging
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 
 import discord
@@ -23,7 +26,14 @@ _ORIG_DOWNLOAD_IMAGE_B64 = download_image_b64
 from front.discord.common.discord_helpers import content
 from lib.text_utils import extract_urls
 from harness.agent.tool_registry.mcp.fact_check import build_link_summaries_from_text
+import harness.agent.tool_registry.web_research as _web_research
+from harness.agent.tool_registry.web_research import (
+    _is_login_wall_or_error_page,
+    research_dispatch,
+)
 from harness.agent.prompt_parser.prompt_manager.system_prompts import build_media_analysis_text, build_media_prompt_parts
+
+_ORIG_RESEARCH_DISPATCH = research_dispatch
 
 log = logging.getLogger("ollama_bot.common.message_media")
 
@@ -216,6 +226,123 @@ async def _url_image_to_base64(url: str, *, max_bytes: int, timeout_sec: float) 
     return await target(url, max_bytes=max_bytes, timeout_sec=timeout_sec)
 
 
+_X_ESCALATION_EXCLUDED_HOSTS: tuple[str, ...] = ("x.com", "twitter.com")
+_JP_LOGIN_WALL_PHRASES: tuple[str, ...] = (
+    "ログインしてください",
+    "ログインが必要です",
+    "サインインしてください",
+    "会員登録が必要",
+)
+
+
+def _is_x_domain_url(url: str) -> bool:
+    """格上げ対象外とする X / Twitter ドメインかを判定する。"""
+    try:
+        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _X_ESCALATION_EXCLUDED_HOSTS)
+
+
+def _is_link_summary_browser_escalation_enabled() -> bool:
+    """リンク要約のブラウザ格上げ設定（既定 True）を取得する。"""
+    raw = cfg("OLLAMA_LINK_SUMMARY_BROWSER_ESCALATION", True)
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _extract_browser_content_text(result: Any) -> str:
+    """research_dispatch(mode='browser_read_url') の戻り値から本文テキストを抽出する。"""
+    if not isinstance(result, dict):
+        return ""
+    if str(result.get("error") or "").strip():
+        return ""
+    if result.get("used_browser") is False:
+        return ""
+    sources = result.get("sources")
+    if isinstance(sources, list):
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            if str(src.get("source_type") or "").strip().lower() == "browser":
+                text = str(src.get("content_text") or "").strip()
+                if text:
+                    return text
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            text = str(src.get("content_text") or "").strip()
+            if text:
+                return text
+    return str(result.get("content_text") or "").strip()
+
+
+def _looks_like_escalation_login_wall(text: str) -> bool:
+    """取得テキストがログイン壁・エラーページ相当かを判定する。"""
+    if _is_login_wall_or_error_page(text):
+        return True
+    if len(text) <= 300 and any(phrase in text for phrase in _JP_LOGIN_WALL_PHRASES):
+        return True
+    return False
+
+
+async def _escalate_failed_link_summary(
+    failed_urls: list[str],
+    *,
+    max_summary_chars: int,
+) -> str | None:
+    """軽量取得に失敗した URL（X ドメイン除外の先頭1件のみ）をブラウザ読み取りへ格上げする。"""
+    if not failed_urls or not _is_link_summary_browser_escalation_enabled():
+        return None
+    target_url = next(
+        (str(u).strip() for u in failed_urls if str(u or "").strip() and not _is_x_domain_url(str(u))),
+        None,
+    )
+    if not target_url:
+        return None
+
+    raw_timeout = cfg("OLLAMA_LINK_SUMMARY_BROWSER_TIMEOUT_SEC", 15.0)
+    try:
+        timeout_sec = max(float(15.0 if raw_timeout is None else raw_timeout), 0.1)
+    except (TypeError, ValueError):
+        timeout_sec = 15.0
+
+    dispatch_fn = (
+        research_dispatch
+        if research_dispatch is not _ORIG_RESEARCH_DISPATCH
+        else _web_research.research_dispatch
+    )
+    result: str | None = None
+    try:
+        res = await asyncio.wait_for(
+            dispatch_fn(target_url, mode="browser_read_url"),
+            timeout=timeout_sec,
+        )
+        raw_text = _extract_browser_content_text(res)
+        text = re.sub(r"\s+", " ", raw_text).strip()
+        if text and not _looks_like_escalation_login_wall(text):
+            limit = max(int(max_summary_chars), 1)
+            result = f"{target_url} | 要約: {text[:limit]}"
+    except asyncio.TimeoutError:
+        log.debug(
+            "[media] link summary browser escalation timed out: url=%s timeout=%.1f",
+            target_url,
+            timeout_sec,
+        )
+    except Exception as e:
+        log.debug(
+            "[media] link summary browser escalation failed: url=%s err=%r",
+            target_url,
+            e,
+        )
+
+    log.info("[media] link summary browser escalation: url=%s ok=%s", target_url, bool(result))
+    return result
+
+
 async def build_message_media_context(message: discord.Message) -> dict[str, Any]:
     max_links = max(int(cfg("OLLAMA_MAX_LINK_SUMMARIES", 2) or 2), 0)
     timeout_sec = float(cfg("OLLAMA_MEDIA_FETCH_TIMEOUT_SEC", 5) or 5)
@@ -223,12 +350,28 @@ async def build_message_media_context(message: discord.Message) -> dict[str, Any
 
     target_msg = await resolve_message_with_media(message)
     images = await extract_base64_images(target_msg)
-    link_summaries = await build_link_summaries_from_text(
+    link_result = await build_link_summaries_from_text(
         content(message),
         max_links=max_links,
         timeout_sec=timeout_sec,
         max_summary_chars=max_summary_chars,
+        return_failures=True,
     )
+    if isinstance(link_result, tuple) and len(link_result) == 2:
+        raw_summaries, raw_failed_urls = link_result
+        link_summaries = list(raw_summaries or [])
+        failed_urls = list(raw_failed_urls or [])
+    else:
+        link_summaries = list(link_result or [])
+        failed_urls = []
+
+    if failed_urls and _is_link_summary_browser_escalation_enabled():
+        escalated_summary = await _escalate_failed_link_summary(
+            failed_urls,
+            max_summary_chars=max_summary_chars,
+        )
+        if escalated_summary and escalated_summary not in link_summaries:
+            link_summaries.append(escalated_summary)
 
     # 2段階Visionパイプライン: 画像が存在する場合に客観的キャプションを抽出
     image_descriptions: list[str] = []

@@ -4,6 +4,7 @@ import asyncio
 import re
 import unicodedata
 from typing import Any, Iterable, Literal
+from urllib.parse import urlparse, urlunparse
 
 __all__ = [
     "compact_whitespace",
@@ -17,6 +18,8 @@ __all__ = [
     "extract_effective_first_clause",
     "extract_urls",
     "strip_urls",
+    "X_PROXY_HOSTS",
+    "normalize_x_proxy_url",
     "resolve_persona_tone_markers",
 ]
 
@@ -231,4 +234,47 @@ def resolve_persona_tone_markers(raw_val: Any) -> tuple[str, ...] | None:
         items = tuple(str(m).strip() for m in raw_val if str(m).strip())
         return items if items else None
     return None
+
+
+X_PROXY_HOSTS: frozenset[str] = frozenset(
+    {
+        "vxtwitter.com",
+        "www.vxtwitter.com",
+        "fxtwitter.com",
+        "www.fxtwitter.com",
+        "fixupx.com",
+        "www.fixupx.com",
+        "twittpr.com",
+        "www.twittpr.com",
+    }
+)
+
+
+def normalize_x_proxy_url(url: str) -> str:
+    """X 埋め込みプロキシ URL のホストを x.com へ正規化する（読み取り用）。
+
+    vxtwitter.com / fxtwitter.com / fixupx.com / twittpr.com（および各 www. 付き）の
+    http/https URL について、ユーザー情報やポートを含まない通常形式のみ netloc を
+    x.com に差し替えて返す。対象外・非標準形式・解析失敗時は入力をそのまま返す。
+    """
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return url
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+            or "@" in parsed.netloc
+            or ":" in parsed.netloc
+        ):
+            return url
+        host = parsed.hostname
+        if not host or host not in X_PROXY_HOSTS:
+            return url
+        return urlunparse(parsed._replace(netloc="x.com"))
+    except Exception:
+        return url
 

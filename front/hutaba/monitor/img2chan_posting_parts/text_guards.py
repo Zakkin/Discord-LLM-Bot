@@ -309,7 +309,7 @@ def _build_hutaba_post_emotion_reason(
     thread: dict[str, Any] | None,
     comment: str,
     target_reply: dict[str, Any] | None = None,
-    dominant_emotion: str = "joy",
+    dominant_emotion: str = "neutral",
     max_chars: int = 55,
     *,
     url: str = "",
@@ -327,7 +327,7 @@ def _build_hutaba_post_emotion_reason(
     has_target = isinstance(target_reply, dict) and bool(str(target_reply.get("text") or "").strip())
 
     topic_part = f"「{topic}」" if topic else ""
-    dom = str(dominant_emotion or "joy").strip().lower()
+    dom = str(dominant_emotion or "neutral").strip().lower()
 
     if dom in ("joy", "fun", "happy"):
         if has_target:

@@ -96,13 +96,70 @@ class ReflectionFailureTracker:
         self._failed_fingerprints.pop(key, None)
 
 
+def is_no_new_material_backoff_enabled() -> bool:
+    """REFLECTION_NO_NEW_MATERIAL_BACKOFF_ENABLED（既定 True）が有効かを返す。"""
+    return _cfg_bool("REFLECTION_NO_NEW_MATERIAL_BACKOFF_ENABLED", True)
+
+
+def extract_material_keys(memories: Iterable[Any]) -> frozenset[str]:
+    """内省対象記憶リストから新材料判定用の決定的キー集合を返す。"""
+    counts: dict[str, int] = {}
+    keys: set[str] = set()
+    for mem in memories:
+        if isinstance(mem, dict):
+            mem_id = mem.get("id")
+            updated = str(mem.get("updated_at") or mem.get("created_at") or "").strip()
+            content = str(mem.get("content") or "").strip()
+            if mem_id is not None:
+                base = f"id:{mem_id}|{updated}|{content[:80]}"
+            else:
+                uid = mem.get("user_id")
+                base = f"raw:{uid}|{updated}|{content[:160]}"
+        else:
+            base = f"obj:{str(mem)[:160]}"
+        cnt = counts.get(base, 0) + 1
+        counts[base] = cnt
+        keys.add(f"{base}#{cnt}")
+    return frozenset(keys)
+
+
+class ReflectionMaterialTracker:
+    """通常反省ターゲットごとに前回完了時の材料キー集合を保持し、新材料なしの再実行を間引くトラッカー。"""
+
+    def __init__(self) -> None:
+        self._completed_keys: dict[str, frozenset[str]] = {}
+
+    def should_skip(self, key: str, material_keys: frozenset[str]) -> bool:
+        """前回完了時の材料以降に新しい記憶が増えていない（部分集合である）場合 True を返す。"""
+        if not is_no_new_material_backoff_enabled():
+            return False
+        prev = self._completed_keys.get(key)
+        if prev is None:
+            return False
+        return material_keys.issubset(prev)
+
+    def record_completed(self, key: str, material_keys: frozenset[str]) -> None:
+        """正常完了（保存0件を含む）したターゲットの材料キー集合を記録する。"""
+        self._completed_keys[key] = frozenset(material_keys)
+
+    def clear(self, key: str | None = None) -> None:
+        """記録を消去する（テスト・手動リセット用）。"""
+        if key is None:
+            self._completed_keys.clear()
+        else:
+            self._completed_keys.pop(key, None)
+
+
 __all__ = [
     "REFLECTION_JSON_ONLY_SUFFIX",
     "DEEP_REFLECTION_JSON_ONLY_SUFFIX",
     "is_json_only_suffix_enabled",
     "apply_json_only_suffix",
     "is_backoff_enabled",
+    "is_no_new_material_backoff_enabled",
     "material_fingerprint",
+    "extract_material_keys",
     "failure_key",
     "ReflectionFailureTracker",
+    "ReflectionMaterialTracker",
 ]

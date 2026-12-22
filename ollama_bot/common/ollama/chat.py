@@ -5,8 +5,6 @@ import hashlib
 import logging
 from typing import Any
 
-import aiohttp
-
 from ..json_compat import dumps as json_dumps, loads as json_loads
 from harness.agent.prompt_parser.parser.salvage import _strip_think_blocks
 from .client import (
@@ -70,10 +68,17 @@ async def _post_chat_once(
             request_payload["presence_penalty"] = opts["presence_penalty"]
         think_flag = payload.get("think")
         if isinstance(think_flag, bool):
-            request_payload["chat_template_kwargs"] = {"enable_thinking": think_flag}
+            reasoning_level = "xhigh" if think_flag else "low"
+            request_payload["chat_template_kwargs"] = {
+                "enable_thinking": think_flag,  # Qwen3 / Qwen3.5
+                "reasoning_effort": reasoning_level,  # Muse-Glimmer 1.5
+                "reasoning_strength": reasoning_level,  # Muse-Glimmer 1.0 系の綴り
+            }
             log.debug(
-                "openai think passthrough: enable_thinking=%s model=%s",
+                "openai think passthrough: enable_thinking=%s reasoning_effort=%s reasoning_strength=%s model=%s",
                 think_flag,
+                reasoning_level,
+                reasoning_level,
                 payload.get("model", "default"),
             )
 
@@ -231,7 +236,7 @@ async def _post_chat_once(
                         done_reason = data.get("done_reason")
                         truncated = bool(data.get("truncated", False))
                         log_ollama_metrics(log, model_name, data)
-    except (asyncio.TimeoutError, TimeoutError) as e:
+    except (asyncio.TimeoutError, TimeoutError):
         log.warning(
             "ollama request timed out after %.1fs: model=%s endpoint=%s stream=%s payload_sha256=%s",
             timeout_sec if timeout_sec is not None else 0.0,

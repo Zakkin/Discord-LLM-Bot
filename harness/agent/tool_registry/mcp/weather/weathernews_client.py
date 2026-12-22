@@ -6,7 +6,12 @@
 from __future__ import annotations
 
 import asyncio
-from html.parser import HTMLParser
+from lib.dom_extract import (
+    DomElement,
+    element_text,
+    find_all,
+    parse_html,
+)
 import logging
 import re
 from typing import Any
@@ -27,48 +32,52 @@ DEFAULT_USER_AGENT = (
 )
 
 
-class _SimpleHTMLTopicExtractor(HTMLParser):
-    """軽量HTMLパーサー（HTMLからトピックリンクとタイトル、テキストを抽出）"""
+def _extract_anchor_title(anchor: DomElement) -> str:
+    """<a> 要素からトピック見出しテキストを抽出する（子要素間も空白区切りで整形）。"""
+    parts: list[str] = []
+    for child in anchor.children:
+        if isinstance(child, str):
+            chunk = " ".join(line.strip() for line in child.splitlines() if line.strip())
+        else:
+            chunk = " ".join(
+                line.strip()
+                for line in element_text(child, br_as_newline=True).splitlines()
+                if line.strip()
+            )
+        if chunk:
+            parts.append(chunk)
+    return " ".join(parts).strip()
 
-    def __init__(self, base_url: str) -> None:
-        super().__init__()
-        self.base_url = base_url
-        self.topics: list[WNITopicItem] = []
-        self._current_href: str | None = None
-        self._current_text: list[str] = []
-        self._in_anchor = False
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "a":
-            for attr_name, attr_val in attrs:
-                if attr_name == "href" and attr_val:
-                    if "/s/topics/" in attr_val or "/topics/" in attr_val:
-                        self._current_href = urljoin(self.base_url, attr_val)
-                        self._in_anchor = True
-                        self._current_text = []
-                        break
+def _extract_topics_from_html_dom(
+    html: str,
+    base_url: str = WNI_BASE_URL,
+) -> list[WNITopicItem]:
+    """lib.dom_extract による DOM 探索でトピックス一覧を抽出する。"""
+    dom = parse_html(html)
+    if dom is None:
+        return []
 
-    def handle_data(self, data: str) -> None:
-        if self._in_anchor and data.strip():
-            self._current_text.append(data.strip())
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "a" and self._in_anchor:
-            title = " ".join(self._current_text).strip()
-            if self._current_href and title and len(title) >= 6:
-                # 重複チェック
-                if not any(t.url == self._current_href or t.title == title for t in self.topics):
-                    self.topics.append(
-                        WNITopicItem(
-                            title=title,
-                            summary="",
-                            published_at="",
-                            url=self._current_href,
-                        )
-                    )
-            self._in_anchor = False
-            self._current_href = None
-            self._current_text = []
+    topics: list[WNITopicItem] = []
+    for anchor in find_all(dom, tag="a"):
+        href = anchor.attrs.get("href", "").strip()
+        if not href or ("/s/topics/" not in href and "/topics/" not in href):
+            continue
+        full_url = urljoin(base_url, href)
+        title = _extract_anchor_title(anchor)
+        if not title or len(title) < 6:
+            continue
+        if any(t.url == full_url or t.title == title for t in topics):
+            continue
+        topics.append(
+            WNITopicItem(
+                title=title,
+                summary="",
+                published_at="",
+                url=full_url,
+            )
+        )
+    return topics
 
 
 class WeathernewsClient:
@@ -107,13 +116,12 @@ class WeathernewsClient:
         topics: list[WNITopicItem] = []
         if html:
             try:
-                parser = _SimpleHTMLTopicExtractor(WNI_BASE_URL)
-                parser.feed(html)
-                topics = parser.topics
+                dom_extracted = _extract_topics_from_html_dom(html, WNI_BASE_URL)
+                topics = dom_extracted
             except Exception as e:
                 log.warning("[tool_registry] WNI HTML parse error: %s", e)
 
-        # 正規表現による追加補完（もしHTMLParserで取れなかった場合）
+        # 正規表現による追加補完（もしDOM抽出で取れなかった場合）
         if not topics and html:
             pattern = re.compile(r'<a[^>]+href=["\'](/s/topics/\d+/[^"\']*)["\'][^>]*>(.*?)</a>', re.DOTALL)
             for match in pattern.finditer(html):

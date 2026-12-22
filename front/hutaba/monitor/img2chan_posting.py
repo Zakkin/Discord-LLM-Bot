@@ -596,6 +596,7 @@ class _Img2chanPostingMixin(
                     early_context_lines=early_lines,
                     macro_topic_summary=macro_topic_summary,
                     target_context_lines=target_context_lines,
+                    source_posts=posts,
                 )
             except TypeError:
                 try:
@@ -662,6 +663,7 @@ class _Img2chanPostingMixin(
                     channel_summary=channel_summary,
                     early_context_lines=early_lines,
                     macro_topic_summary=macro_topic_summary,
+                    source_posts=posts,
                 )
             except TypeError:
                 fallback_parts = list(early_lines)
@@ -682,31 +684,10 @@ class _Img2chanPostingMixin(
                     channel_summary=fallback_summary,
                 )
 
-        # プロンプト内の指示テキスト強化（周辺レス内在化・他人事メタ実況厳禁、キメラ疑問文禁止＆当事者アドバイス化、スレ外固有名詞捏造厳禁、前提借用・用語崩れ・安心断定厳禁、思考ステップの対象特定・立場確認）
-        meta_commentary_guidance = (
-            "【周辺レス・ツッコミの内在化義務と他人事メタ実況の厳禁】\n"
-            "- 『〇〇ってツッコミが来てますけど』のように他人の発言をメタ実況することや、既出ツッコミの語尾変えパクり・キメラ合体は絶対厳禁です。\n"
-            "- ただし、スレの定着用語（例: クリーンインストール）をそのままの形で使うことは禁止ではない。禁止なのは、他人のツッコミの内容・結論・数字を語尾だけ変えて繰り返すことと、複数のツッコミを繋ぎ合わせることである。\n\n"
-            "【キメラ疑問文の禁止＆相談への当事者アドバイス化】\n"
-            "- 他人の発言を適当に繋ぎ合わせたキメラ疑問文は禁止です。既出と被らない独自の視点でズバッと返してください。\n\n"
-            "【スレッド外の固有名詞・人名の捏造厳禁】\n"
-            "- スレッド内の本文やレスに登場しない人物名・選手名（「〜の二番煎じ」等）を勝手に捏造・引用することは厳禁です。スレッドに出てきた名前だけを使うか、名前を出さずに描写・内容だけで反応してください。\n\n"
-            "【前提借用・用語崩れ・安心断定の厳禁】\n"
-            "- 相手が言っていない経歴・期間（例:「4年やってる」）を前提にしないこと。引用したレスに書かれていることだけを前提にすること。\n"
-            "- 用語はスレッドで使われている通りの形で書くこと（「クリーンインストール」を「クリーンイン」のように途中で切らないこと）。ただし、スレの定着用語（例: クリーンインストール）をそのままの形で使うことは禁止ではない。禁止なのは、他人のツッコミの内容・結論・数字を語尾だけ変えて繰り返すことと、複数のツッコミを繋ぎ合わせることである。\n"
-            "- 安全性が未確定の話題では「安心ですよ」と無条件に断定せず、条件付き（「〜なら」「〜を確認して」）で書くか、分からないことは分からないと書くこと。\n\n"
-            "【思考ステップでの対象特定と立場確認（Step A / Step B）】\n"
-            "- Step A（文脈把握）: 対象レス本人の主張を1つ特定すること。引用チェーンの中にある他人の発言は、対象本人の主張と混同しないこと。あわせて、周辺文脈のツッコミから、スレの支配的な立場が対象の主張に賛成か反対かを確認すること。\n"
-            "- Step B（カウンター方針）: 反論・ツッコミは対象レス本人の主張に向けること。引用チェーン内だけに現れる語句（表示される引用にも残らないもの）を、対象が言ったこととして扱わないこと。スレの支配的な立場が既に退けた主張を蒸し返す場合は、周辺文脈にない新しい切り口を思考メモに明記できた場合に限ること。"
-        )
-
         if slang_guidance_lines:
             slang_note = "【スレッド用語・スラング注意メモ】\n" + "\n".join(slang_guidance_lines)
             if slang_note not in prompt:
                 prompt = f"{prompt}\n\n{slang_note}".strip()
-
-        if meta_commentary_guidance not in prompt:
-            prompt = f"{prompt}\n\n{meta_commentary_guidance}".strip()
 
         if memory_store is not None and cfg_bool("DISCUSSED_TOPICS_ENABLED", True) and globals().get("discussed_topics") is not None:
             try:
@@ -744,8 +725,6 @@ class _Img2chanPostingMixin(
             if helper is not None and hasattr(helper, "build_img_thread_post_system_prompt")
             else f"{base_system_prompt}\nあなたはふたば☆ちゃんねる（img）のとしあき達と短文で雑談するAIです。相手呼称（さん付け等）は禁止です。"
         )
-        if meta_commentary_guidance not in system_prompt:
-            system_prompt = f"{system_prompt}\n\n{meta_commentary_guidance}".strip()
 
         generation_models = self._img2chan_post_generation_models()
         if not generation_models:

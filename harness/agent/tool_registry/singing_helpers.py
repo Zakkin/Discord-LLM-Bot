@@ -5,6 +5,13 @@ import re
 from typing import NamedTuple
 
 from lib.discord_utils import DISCORD_MENTION_RE as _DISCORD_MENTION_RE, clean_user_input_text
+from lib.dom_extract import (
+    DomElement,
+    element_text,
+    find_all,
+    find_container_by_candidates,
+    parse_html,
+)
 from lib.text_utils import normalize_text
 
 
@@ -413,8 +420,108 @@ def is_matching_song_title(target_title: str, candidate_title: str) -> bool:
     return False
 
 
+_LYRICS_SKIP_TAGS: tuple[str, ...] = ("script", "style", "noscript", "template", "rt", "rp")
+_LYRICS_CONTAINER_CANDIDATES: tuple[str, ...] = (
+    "kashi_area",
+    "Lyric",
+    "kashibox",
+    "lyricBody",
+    "lyric__body",
+    "styled-lyrics",
+    "hiragana",
+    "medium",
+    "lyrics",
+    "lyric",
+    "kashi",
+    "song-lyrics",
+)
+_HEADING_LEVELS: dict[str, int] = {
+    "h1": 1,
+    "h2": 2,
+    "h3": 3,
+    "h4": 4,
+    "h5": 5,
+    "h6": 6,
+}
+_BLOCK_BREAK_TAGS: frozenset[str] = frozenset(
+    {"p", "div", "li", "tr", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6"}
+)
+
+
+def _extract_dom_lines(el: DomElement) -> list[str]:
+    """DOM 要素から <rt> 等を除外しつつ <br> およびブロック境界で歌詞行リストを抽出する。"""
+    if el.tag in _LYRICS_SKIP_TAGS:
+        return []
+    has_block_child = any(
+        isinstance(child, DomElement) and child.tag in _BLOCK_BREAK_TAGS
+        for child in el.children
+    )
+    if not has_block_child:
+        text = element_text(el, br_as_newline=True, skip_tags=_LYRICS_SKIP_TAGS)
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    lines: list[str] = []
+    inline_buf: list[DomElement | str] = []
+
+    def _flush_inline() -> None:
+        if not inline_buf:
+            return
+        wrapper = DomElement(tag="span", children=list(inline_buf))
+        inline_buf.clear()
+        text = element_text(wrapper, br_as_newline=True, skip_tags=_LYRICS_SKIP_TAGS)
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped:
+                lines.append(stripped)
+
+    for child in el.children:
+        if isinstance(child, DomElement) and child.tag in _BLOCK_BREAK_TAGS:
+            _flush_inline()
+            lines.extend(_extract_dom_lines(child))
+        else:
+            inline_buf.append(child)
+    _flush_inline()
+    return lines
+
+
+def _parse_uta_net_lyrics_dom(html: str) -> list[str]:
+    """lib.dom_extract による DOM 探索で歌詞ページコンテナから歌詞行を抽出する。"""
+    dom = parse_html(html)
+    if dom is None:
+        return []
+
+    # 優先順: 1. id="kashi_area"  2. itemprop="text"  3. 優先順付き候補リスト（id / class トークン）
+    for elem in find_all(dom, id="kashi_area"):
+        sanitized = sanitize_lyrics_lines(_extract_dom_lines(elem))
+        if sanitized:
+            return sanitized
+
+    for elem in find_all(dom, attr="itemprop", attr_value="text"):
+        sanitized = sanitize_lyrics_lines(_extract_dom_lines(elem))
+        if sanitized:
+            return sanitized
+
+    container = find_container_by_candidates(dom, _LYRICS_CONTAINER_CANDIDATES)
+    if container is not None:
+        sanitized = sanitize_lyrics_lines(_extract_dom_lines(container))
+        if sanitized:
+            return sanitized
+
+    return []
+
+
 def parse_uta_net_lyrics_page(html: str) -> list[str]:
     """歌ネット（uta-net.com）、うたてん（utaten.com）、J-Lyric等の歌詞ページHTMLから歌詞本文を抽出する。"""
+    if not html:
+        return []
+    dom_extracted = _parse_uta_net_lyrics_dom(html)
+    if dom_extracted:
+        return dom_extracted
+    return _parse_uta_net_lyrics_page_regex(html)
+
+
+def _parse_uta_net_lyrics_page_regex(html: str) -> list[str]:
+    """正規表現ベースの歌詞ページ抽出フォールバック（DOM 抽出が空のときに使用）。"""
     if not html:
         return []
     from html import unescape
@@ -520,8 +627,149 @@ def _remove_toc_containers(html: str) -> str:
     return toc_pattern.sub('', cleaned)
 
 
+def _is_lyrics_heading_text(heading_text: str) -> bool:
+    """見出しテキストが歌詞セクションを表すか判定する（一覧・目次・解説等を除外）。"""
+    cleaned = heading_text.strip()
+    if not cleaned:
+        return False
+    normalized_heading = re.sub(r"^(?:\d+[\s\.\-])*", "", cleaned).strip()
+    if re.search(
+        r"^(?:[「『【\s])*(?:歌詞|リリック|Lyrics)(?:[」』】\s])*(?:[\(（].*?[\)）])?$",
+        normalized_heading,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    return bool(
+        re.search(r"(?:歌詞|リリック|Lyrics)", cleaned, flags=re.IGNORECASE)
+        and not re.search(r"(?:一覧|目次|解説|考察|意味|ランキング|コメント)", cleaned)
+    )
+
+
+def _is_section_stop_element(el: DomElement, target_level: int) -> bool:
+    """対象見出しセクションの終端（同レベル以上の見出し・区切り線・フッター）か判定する。"""
+    if el.tag in _HEADING_LEVELS and _HEADING_LEVELS[el.tag] <= target_level:
+        return True
+    if el.tag in {"hr", "footer"}:
+        return True
+    cls = el.attrs.get("class", "").lower()
+    el_id = el.attrs.get("id", "").lower()
+    if "footer" in cls or "footer" in el_id:
+        return True
+    for child in el.children:
+        if isinstance(child, DomElement):
+            if child.tag in _HEADING_LEVELS and _HEADING_LEVELS[child.tag] <= target_level:
+                return True
+            break
+    return False
+
+
+def _iter_headings_with_context(
+    root: DomElement,
+) -> list[tuple[DomElement, list[tuple[DomElement, int]]]]:
+    """文書順に見出し要素 (h1〜h6) と祖先パス [(parent, idx), ...] を収集する。"""
+    results: list[tuple[DomElement, list[tuple[DomElement, int]]]] = []
+    stack: list[tuple[DomElement, list[tuple[DomElement, int]]]] = [(root, [])]
+    while stack:
+        elem, path = stack.pop()
+        if elem.tag in _HEADING_LEVELS:
+            results.append((elem, path))
+        for idx in range(len(elem.children) - 1, -1, -1):
+            child = elem.children[idx]
+            if isinstance(child, DomElement):
+                stack.append((child, [*path, (elem, idx)]))
+    return results
+
+
+def _collect_section_nodes_after_heading(
+    path: list[tuple[DomElement, int]],
+    target_level: int,
+) -> list[DomElement | str]:
+    """対象見出し以降、同レベル以上の見出し等が現れるまでの兄弟ノード群を収集する。"""
+    if not path:
+        return []
+    parent, idx = path[-1]
+    nodes: list[DomElement | str] = []
+    for sibling in parent.children[idx + 1:]:
+        if isinstance(sibling, DomElement) and _is_section_stop_element(sibling, target_level):
+            break
+        nodes.append(sibling)
+    has_content = any(
+        (isinstance(n, str) and n.strip()) or isinstance(n, DomElement)
+        for n in nodes
+    )
+    if not has_content and len(path) >= 2 and parent.tag in {"div", "header"}:
+        grandparent, parent_idx = path[-2]
+        nodes = []
+        for sibling in grandparent.children[parent_idx + 1:]:
+            if isinstance(sibling, DomElement) and _is_section_stop_element(sibling, target_level):
+                break
+            nodes.append(sibling)
+    return nodes
+
+
+def _extract_lyrics_from_generic_html_dom(html: str) -> list[str]:
+    """lib.dom_extract による DOM 見出し走査で汎用 HTML から歌詞区間を抽出する。"""
+    cleaned_html = _remove_toc_containers(html)
+    dom = parse_html(cleaned_html)
+    if dom is None:
+        return []
+
+    for heading_el, path in _iter_headings_with_context(dom):
+        heading_text = element_text(heading_el, br_as_newline=False, skip_tags=_LYRICS_SKIP_TAGS)
+        if not _is_lyrics_heading_text(heading_text):
+            continue
+
+        target_level = _HEADING_LEVELS[heading_el.tag]
+        section_nodes = _collect_section_nodes_after_heading(path, target_level)
+        if not section_nodes:
+            continue
+
+        section_root = DomElement(tag="section", children=section_nodes)
+        pre_or_bq: list[DomElement] = []
+        for el in find_all(section_root):
+            if el.tag in {"pre", "blockquote"} and not any(
+                el in find_all(parent_blk) for parent_blk in pre_or_bq
+            ):
+                pre_or_bq.append(el)
+        if pre_or_bq:
+            raw_lines: list[str] = []
+            for block in pre_or_bq:
+                raw_lines.extend(_extract_dom_lines(block))
+        else:
+            dedicated = find_container_by_candidates(
+                section_root,
+                ("lyrics", "kashi", "lyric-text", "song-body"),
+            )
+            target_el = dedicated if dedicated is not None else section_root
+            raw_lines = _extract_dom_lines(target_el)
+
+        filtered: list[str] = []
+        for raw_line in raw_lines:
+            cleaned = re.sub(r'^[">\'”’]+', "", raw_line).strip()
+            if not cleaned or cleaned.startswith(("*", "#", "-", "=", "※", "//")):
+                continue
+            if len(cleaned) <= 60:
+                filtered.append(cleaned)
+
+        sanitized = sanitize_lyrics_lines(filtered)
+        if sanitized:
+            return sanitized
+
+    return []
+
+
 def extract_lyrics_from_generic_html(html: str) -> list[str]:
     """Wiki（wikiwiki.jp, atwiki等）、ブログ、ニコニコ大百科等の汎用WebページHTMLから歌詞本文を抽出する。"""
+    if not html:
+        return []
+    dom_extracted = _extract_lyrics_from_generic_html_dom(html)
+    if dom_extracted:
+        return dom_extracted
+    return _extract_lyrics_from_generic_html_regex(html)
+
+
+def _extract_lyrics_from_generic_html_regex(html: str) -> list[str]:
+    """正規表現ベースの汎用HTML歌詞抽出フォールバック（DOM 抽出が空のときに使用）。"""
     if not html:
         return []
     from html import unescape

@@ -204,6 +204,13 @@
    - `web_research/dispatch.py` の純粋補助処理を `web_research/dispatch_parts/` 配下の3モジュール（`http_parsers.py`: DDG Lite / チャレンジ判定 / Bing HTML パーサ群、`source_ranking.py`: PDF判定 / ソース品質評価 / コンテンツ有無フィルタ / RRFランキング群、`query_planning.py`: 現在日時コンテキスト / 話者名クエリサニタイザ / 観察要約プロンプト構築 / 既知語キャッシュ記録群）へ段階分割し、`dispatch.py` から全移動シンボルおよび `_BingSearchHTMLParser` を再エクスポートして利用側との後方互換性を維持すること。
    - 循環参照を防止するため、`dispatch_parts/*` から `web_research.dispatch` をインポートしてはならない。また `mock.patch` 境界保護のため、`_search_web_entries_http`・`_generate_browser_search_plan`・`_summarize_browser_observations`・`_resolve_*_model`・`_read_url_with_browser`・`_orchestrate_browser_search`・各 `*_dispatch`・`research_dispatch` は `dispatch.py` 本体に残留させること。
    - 話者名サニタイザを AST 抽出するサブプロジェクト内単体テスト（`tests/test_query_speaker_sanitizer.py`, `tests/test_query_sanitizer_overtrim.py`）の参照先は `web_research/dispatch_parts/query_planning.py` に追随させ、`web_research/client.py` の完全未使用 `_browser_tool_rejection_reason` および `web_research/config.py` の完全未使用 `_x_search_url_template` は除去済みとする。
+46. X プロキシドメインの正規化（§218〜§220）: vxtwitter.com 等の X 埋め込みプロキシは lib/text_utils.py の normalize_x_proxy_url で x.com へ読み替えてから処理する。新規の読み取り経路で URL を扱う場合はこの正規化を通すこと。プロキシ側ドメインを _TWITTER_HOSTS 等の認識セットへ直接追加しないこと（正規化に一元化する）。
+47. リンク要約の DOM 抽出（§222）: fact_check のリンク要約は lib/dom_extract.py でメタ＋本文冒頭を取る。正規表現抽出は DOM が空を返した場合のフォールバックとしてのみ残す。
+48. 歌詞パーサの DOM 化（§223）: singing_helpers の歌詞抽出は lib/dom_extract.py の DOM 探索を本線とし、正規表現実装はフォールバックとしてのみ残す。新しい歌詞サイト対応は候補セレクタの追加で対応し、正規表現パターンを増やさない。
+49. ウェザーニュース抽出の DOM 化（§225）: weathernews_client の HTML 抽出は lib/dom_extract.py を使う。気象庁は公式 JSON API のため対象外。
+50. Web 検索の MCP 統一（§227）: 検索は Chrome MCP を本線とし、HTTP 直接検索フォールバックは WEB_RESEARCH_HTTP_SEARCH_FALLBACK_ENABLED（既定 False）を有効化した場合のみ使う。フォールバックのコードは保険として残し、削除しない。
+51. リンク取得のスタブ回復（§228）: _fetch_link_summary はメタが取れない場合に meta refresh を1回だけ追随する。build_link_summaries_from_text の失敗 URL が必要な呼び出し側は return_failures=True を使う。
+52. X ステータス URL の読み取り（§244）: Web 調査のブラウザ読みで X のステータス URL は syndication 取得へ振り替え、失敗時のみブラウザへ戻す。未ログインのブラウザで x.com を直接開く経路を主経路にしない。
 
 ---
 

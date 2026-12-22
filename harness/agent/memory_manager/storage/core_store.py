@@ -709,6 +709,7 @@ class _MemoryCoreMixin(_MemoryMixinBase):
                 ("user_interests", "user_id"),
                 ("feedback_items", "user_id"),
                 ("training_candidates", "user_id"),
+                ("memory_extraction_markers", "user_id"),
             ]
             for tbl, uid_col in tables:
                 try:
@@ -822,3 +823,86 @@ class _MemoryCoreMixin(_MemoryMixinBase):
             "profile": profile,
             "habit_profile": habit_profile,
         }
+
+    async def has_memory_extraction_marker(
+        self,
+        *,
+        persona: str,
+        utterance_key: str,
+    ) -> bool:
+        """指定した発言キーの記憶抽出が既に正常完了しているか返す（§211）。"""
+        await self._ensure_initialized()
+        key = str(utterance_key or "").strip()
+        if not key:
+            return False
+        async with self._cursor() as cur:
+            await cur.execute(
+                """
+                SELECT 1
+                FROM memory_extraction_markers
+                WHERE persona = ?
+                  AND utterance_key = ?
+                LIMIT 1
+                """,
+                (persona, key),
+            )
+            row = await cur.fetchone()
+            return row is not None
+
+    async def mark_memory_extraction_done(
+        self,
+        *,
+        persona: str,
+        utterance_key: str,
+        guild_id: int | None = None,
+        channel_id: int | None = None,
+        user_id: int | None = None,
+        stored_count: int = 0,
+    ) -> None:
+        """指定した発言キーの記憶抽出完了マーカーを永続化する（§211）。"""
+        await self._ensure_initialized()
+        key = str(utterance_key or "").strip()
+        if not key:
+            return
+        now = utcnow_iso()
+        async with self._cursor(commit=True) as cur:
+            await cur.execute(
+                """
+                INSERT OR REPLACE INTO memory_extraction_markers (
+                    persona, utterance_key, guild_id, channel_id, user_id, stored_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (persona, key, guild_id, channel_id, user_id, max(0, int(stored_count)), now),
+            )
+
+    async def has_exact_memory(
+        self,
+        *,
+        persona: str,
+        guild_id: int | None,
+        user_id: int | None,
+        memory_type: str,
+        content: str,
+    ) -> bool:
+        """同一ペルソナ・ギルド・ユーザー・memory_type で内容が完全一致する既存記憶があるか返す（§211）。"""
+        await self._ensure_initialized()
+        norm_type = str(memory_type or "").strip()[:64]
+        norm_content = str(content or "").strip()[:300]
+        if not norm_type or not norm_content:
+            return False
+        async with self._cursor() as cur:
+            await cur.execute(
+                """
+                SELECT 1
+                FROM memories
+                WHERE persona = ?
+                  AND COALESCE(guild_id, -1) = COALESCE(?, -1)
+                  AND COALESCE(user_id, -1) = COALESCE(?, -1)
+                  AND memory_type = ?
+                  AND content = ?
+                LIMIT 1
+                """,
+                (persona, guild_id, user_id, norm_type, norm_content),
+            )
+            row = await cur.fetchone()
+            return row is not None

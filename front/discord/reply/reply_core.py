@@ -22,7 +22,14 @@ from lib.config_utils import cfg_persona_namespace
 from front.discord.common.bot_identity import resolve_bot_identity
 from front.discord.common.frustration import count_anger_markers
 from front.discord.reply.context_compact import compact_context_lines
-from front.discord.turn_budget import TURN_BUDGET, record_turn_budget_skip, turn_budget_exceeded
+from front.discord.turn_budget import (
+    TURN_BUDGET,
+    format_turn_budget_breakdown,
+    record_turn_budget_call,
+    record_turn_budget_skip,
+    turn_budget_call_scope,
+    turn_budget_exceeded,
+)
 import front.discord.reply.reply_core_common as _reply_core_common_mod
 from harness.agent.memory_manager.logic import get_user_habit_profile_lines
 from harness.agent.prompt_parser.parser.reply_helpers import (
@@ -212,22 +219,32 @@ _builder_wrap_orig: Any = None
 async def _analyze_pre_reply_context(*args: Any, **kwargs: Any) -> Any:
     """Turn-budget-aware proxy for pre-reply analysis (§85)."""
     if turn_budget_exceeded():
-        log.info("[TURN_BUDGET] skipping pre-reply analyzer due to exceeded turn budget")
+        log.info(
+            "[TURN_BUDGET] skipping pre-reply analyzer due to exceeded turn budget breakdown=%s",
+            format_turn_budget_breakdown(),
+        )
         record_turn_budget_skip("analyzer")
         return ({}, list(kwargs.get("memory_lines") or []), kwargs.get("channel_summary"), {})
     fn = getattr(_reply_core_common_mod, "_default_analyze_pre_reply_context", _default_analyze_pre_reply_context)
     if not callable(fn):
         return None
-    res = fn(*args, **kwargs)
-    if inspect.isawaitable(res):
-        return await res
-    return res
+    t0 = time.monotonic()
+    try:
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+    finally:
+        record_turn_budget_call("analyzer", time.monotonic() - t0)
 
 
 async def _budget_guarded_builder_analyzer(*args: Any, **kwargs: Any) -> Any:
     """Skip pre-reply analyzer inside prompt_manager.builder when turn budget is exceeded."""
     if turn_budget_exceeded():
-        log.info("[TURN_BUDGET] skipping pre-reply analyzer due to exceeded turn budget")
+        log.info(
+            "[TURN_BUDGET] skipping pre-reply analyzer due to exceeded turn budget breakdown=%s",
+            format_turn_budget_breakdown(),
+        )
         record_turn_budget_skip("analyzer")
         active_rt = _ACTIVE_BUDGET_RUNTIME.get()
         if active_rt is not None and isinstance(getattr(active_rt, "llm_budget", None), dict):
@@ -236,10 +253,14 @@ async def _budget_guarded_builder_analyzer(*args: Any, **kwargs: Any) -> Any:
     fn = _builder_wrap_orig
     if not callable(fn):
         return ({}, list(kwargs.get("memory_lines") or []), kwargs.get("channel_summary"), {})
-    res = fn(*args, **kwargs)
-    if inspect.isawaitable(res):
-        return await res
-    return res
+    t0 = time.monotonic()
+    try:
+        res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+    finally:
+        record_turn_budget_call("analyzer", time.monotonic() - t0)
 
 
 class OllamaChatReplyCoreMixin(
@@ -507,7 +528,10 @@ class OllamaChatReplyCoreMixin(
                 if ungrounded:
                     log.warning("[DISCORD_GUARD] 文脈外固有名詞の疑いを検知: names=%s reply=%r", ungrounded, reply_content)
                     if turn_budget_exceeded():
-                        log.info("[TURN_BUDGET] skipping name-grounding retry due to exceeded turn budget")
+                        log.info(
+                            "[TURN_BUDGET] skipping name-grounding retry due to exceeded turn budget breakdown=%s",
+                            format_turn_budget_breakdown(),
+                        )
                         record_turn_budget_skip("name_grounding_retry")
                     else:
                         names_str = "』『".join(ungrounded)
@@ -517,14 +541,15 @@ class OllamaChatReplyCoreMixin(
                         )
                         retry_prompt = f"{prompt}{delib_note}"
                         retry_cleaned = self._clean_duplicate_prompt_instructions(retry_prompt, reply_system)
-                        retry_reply = await self._call_reply_model_or_fallback(
-                            message,
-                            retry_cleaned,
-                            system_prompt=reply_system,
-                            images=runtime.media.images,
-                            num_predict=num_predict_val,
-                            think_override=think_override,
-                        )
+                        with turn_budget_call_scope("name_grounding_retry"):
+                            retry_reply = await self._call_reply_model_or_fallback(
+                                message,
+                                retry_cleaned,
+                                system_prompt=reply_system,
+                                images=runtime.media.images,
+                                num_predict=num_predict_val,
+                                think_override=False,
+                            )
                         retry_ungrounded = find_ungrounded_person_names(
                             retry_reply,
                             allowed_context_terms,
@@ -553,20 +578,24 @@ class OllamaChatReplyCoreMixin(
                 if tone_reason:
                     log.warning("[PERSONA_TONE] 口調の喪失を検知: reason=%s reply=%r", tone_reason, reply_content)
                     if turn_budget_exceeded():
-                        log.info("[TURN_BUDGET] skipping persona tone retry due to exceeded turn budget")
+                        log.info(
+                            "[TURN_BUDGET] skipping persona tone retry due to exceeded turn budget breakdown=%s",
+                            format_turn_budget_breakdown(),
+                        )
                         record_turn_budget_skip("persona_tone_retry")
                     else:
                         delib_note = _build_persona_tone_retry_note(tone_markers)
                         retry_prompt = f"{prompt}{delib_note}"
                         retry_cleaned = self._clean_duplicate_prompt_instructions(retry_prompt, reply_system)
-                        retry_reply = await self._call_reply_model_or_fallback(
-                            message,
-                            retry_cleaned,
-                            system_prompt=reply_system,
-                            images=runtime.media.images,
-                            num_predict=num_predict_val,
-                            think_override=think_override,
-                        )
+                        with turn_budget_call_scope("persona_tone_retry"):
+                            retry_reply = await self._call_reply_model_or_fallback(
+                                message,
+                                retry_cleaned,
+                                system_prompt=reply_system,
+                                images=runtime.media.images,
+                                num_predict=num_predict_val,
+                                think_override=False,
+                            )
                         if retry_reply and not find_persona_tone_loss(
                             retry_reply,
                             first_person=str(cfg("BOT_FIRST_PERSON", "") or ""),

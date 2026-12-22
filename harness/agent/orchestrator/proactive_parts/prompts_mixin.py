@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, TYPE_CHECKING
 
 import discord
@@ -29,6 +30,11 @@ from .helpers import (
     mark_normal_reply_inactive,
     record_other_channel_message,
     reset_other_channel_message_count,
+)
+from .seed_cooldown import (
+    DUPLICATE_REJECTION_VERDICTS,
+    ProactiveSeedSelection,
+    summarize_utterance_to_topic,
 )
 
 log = logging.getLogger(__name__)
@@ -101,18 +107,28 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         """サブチャンネルの未返信メッセージ数をリセットする。"""
         reset_other_channel_message_count(self, cid)
 
+    def _record_proactive_topic(self, topic: str, *, is_label: bool = False) -> None:
+        """送信済み自発発言の短い話題要約を内部キャッシュへ記録する（§212）。"""
+        summary = summarize_utterance_to_topic(str(topic or ""), is_label=is_label)
+        if not summary:
+            return
+        cache = getattr(self, "_recent_proactive_topics", None)
+        if not isinstance(cache, deque):
+            cache = deque(maxlen=20)
+            with contextlib.suppress(Exception):
+                setattr(self, "_recent_proactive_topics", cache)
+        cache.append(summary)
+
     def _build_proactive_x_timeline_prompt(
         self,
         timeline_block: str,
         *,
         channel_context_block: str = "",
+        recent_topics_block: str = "",
     ) -> str:
         parts = [
-            "Xのタイムラインで見かけた投稿をきっかけにして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
+            "Xのタイムラインで見かけた投稿をきっかけにして、Discordの雑談チャンネルに自然な短い新しい話題を1つ投げて。",
             "投稿本文の丸写しや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[Xタイムライン直近投稿]",
-            timeline_block,
             "",
             "※最重要ルール:",
             "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
@@ -120,6 +136,14 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         ]
         if channel_context_block:
             parts.extend(["", channel_context_block])
+        if recent_topics_block:
+            parts.extend(["", recent_topics_block])
+        parts.extend([
+            "",
+            "[Xタイムライン直近投稿]",
+            timeline_block,
+            "※直前の会話ログへの返事や既出話題への言及はせず、必ず上の[Xタイムライン直近投稿]の話題だけを自然に切り出してください。",
+        ])
         return "\n".join(parts)
 
     def _build_proactive_img_prompt(
@@ -127,13 +151,11 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         catalog_block: str,
         *,
         channel_context_block: str = "",
+        recent_topics_block: str = "",
     ) -> str:
         parts = [
-            "ふたば☆ちゃんねるのIMG掲示板で見かけた面白いスレッドを材料にして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
+            "ふたば☆ちゃんねるのIMG掲示板で見かけた面白いスレッドを材料にして、Discordの雑談チャンネルに自然な短い新しい話題を1つ投げて。",
             "スレッドの丸写しや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[IMG 勢い上位スレッド]",
-            catalog_block,
             "",
             "※最重要ルール:",
             "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
@@ -141,6 +163,14 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         ]
         if channel_context_block:
             parts.extend(["", channel_context_block])
+        if recent_topics_block:
+            parts.extend(["", recent_topics_block])
+        parts.extend([
+            "",
+            "[IMG 勢い上位スレッド]",
+            catalog_block,
+            "※直前の会話ログへの返事や既出話題への言及はせず、必ず上の[IMG 勢い上位スレッド]の話題だけを自然に切り出してください。",
+        ])
         return "\n".join(parts)
 
     def _build_proactive_user_interest_prompt(
@@ -148,13 +178,11 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         interest_block: str,
         *,
         channel_context_block: str = "",
+        recent_topics_block: str = "",
     ) -> str:
         parts = [
-            "サーバーのメンバーが以前興味を持っていた話題をきっかけにして、Discordの雑談チャンネルに自然な短い話題を1つ投げて。",
+            "サーバーのメンバーが以前興味を持っていた話題をきっかけにして、Discordの雑談チャンネルに自然な短い新しい話題を1つ投げて。",
             "分析結果の読み上げや箇条書きは避け、日常の会話として自然に触れること。",
-            "",
-            "[サーバーメンバーの関心事]",
-            interest_block,
             "",
             "※最重要ルール:",
             "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。",
@@ -162,6 +190,14 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         ]
         if channel_context_block:
             parts.extend(["", channel_context_block])
+        if recent_topics_block:
+            parts.extend(["", recent_topics_block])
+        parts.extend([
+            "",
+            "[サーバーメンバーの関心事]",
+            interest_block,
+            "※直前の会話ログへの返事や既出話題への言及はせず、必ず上の[サーバーメンバーの関心事]の話題だけを自然に切り出してください。",
+        ])
         return "\n".join(parts)
 
     async def _resolve_proactive_channel(
@@ -326,6 +362,38 @@ class _ProactivePartsMixin(_ProactivePartsBase):
             reason = "empty" if not str(raw_reply or "").strip() else "rejected"
         return "", reason
 
+    async def _try_swap_seed_after_duplicate(
+        self,
+        *,
+        source: str,
+        verdict: str,
+        current_seed_ids: list[str],
+        tried_seed_ids: set[str],
+        on_seed_used: Callable[[Sequence[str]], None] | None,
+        next_seed_prompt_fn: Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]] | None,
+    ) -> tuple[bool, ProactiveSeedSelection | None]:
+        """重複棄却時に種の使用記録を更新し、差し替え用の別の種を要求する（§212 段階3）。"""
+        if verdict not in DUPLICATE_REJECTION_VERDICTS:
+            return False, None
+        if not current_seed_ids or not callable(next_seed_prompt_fn):
+            return False, None
+        if callable(on_seed_used):
+            on_seed_used(current_seed_ids)
+        tried_seed_ids.update(current_seed_ids)
+        try:
+            replacement = await next_seed_prompt_fn(set(tried_seed_ids))
+        except Exception as e:
+            log.warning("proactive seed swap failed (fail-open) source=%s err=%r", source, e)
+            return True, None
+        if replacement is None or not str(replacement.prompt or "").strip():
+            log.info(
+                "[PROACTIVE_SEED] no replacement seed available after duplicate rejection; skipping retry source=%s tried=%d",
+                source,
+                len(tried_seed_ids),
+            )
+            return True, None
+        return True, replacement
+
     async def _collect_proactive_candidates(
         self,
         prompt: str,
@@ -335,22 +403,35 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         candidate_count: int,
         channel_id: int | None = None,
         recent_replies: list[str] | None = None,
+        initial_seed_ids: Sequence[str] | None = None,
+        on_seed_used: Callable[[Sequence[str]], None] | None = None,
+        next_seed_prompt_fn: Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]] | None = None,
+        initial_selection: ProactiveSeedSelection | None = None,
+        candidate_selections: dict[int, ProactiveSeedSelection] | None = None,
     ) -> tuple[list[dict[str, str]], list[tuple[int, str]]]:
         """最大 candidate_count 本の自発発言下書きを生成し、既存検証を通した候補を集める。"""
-        prompt_with_suffix = append_chat_reply_output_suffix(prompt)
-        retry_prompt = build_output_only_retry_prompt(prompt)
+        current_prompt = prompt
+        prompt_with_suffix = append_chat_reply_output_suffix(current_prompt)
+        retry_prompt = build_output_only_retry_prompt(current_prompt)
+        current_seed_ids = [str(s).strip() for s in (initial_seed_ids or []) if str(s or "").strip()]
+        current_selection = initial_selection
+        tried_seed_ids: set[str] = set()
+        swapped_seed = False
         candidates_meta: list[dict[str, str]] = []
         passed: list[tuple[int, str]] = []
 
         for idx in range(candidate_count):
-            use_retry_prompt = idx > 0 and not passed
+            if current_seed_ids:
+                if callable(on_seed_used):
+                    on_seed_used(current_seed_ids)
+                tried_seed_ids.update(current_seed_ids)
+            use_retry_prompt = idx > 0 and not passed and not swapped_seed
             call_prompt = retry_prompt if use_retry_prompt else prompt_with_suffix
             call_num_predict = (
-                self._proactive_retry_num_predict()
-                if use_retry_prompt
-                else self._proactive_num_predict()
+                self._proactive_retry_num_predict() if use_retry_prompt else self._proactive_num_predict()
             )
-            stage = "retry" if use_retry_prompt else "initial"
+            stage = "seed_swap" if swapped_seed else ("retry" if use_retry_prompt else "initial")
+            swapped_seed = False
             try:
                 raw_reply = await self._call_model(
                     call_prompt,
@@ -359,18 +440,11 @@ class _ProactivePartsMixin(_ProactivePartsBase):
                     timeout_sec=self._proactive_timeout_sec(),
                 )
             except Exception as e:
-                log.warning(
-                    "proactive candidate generation failed (fail-open) source=%s idx=%d err=%r",
-                    source,
-                    idx,
-                    e,
-                )
+                log.warning("proactive candidate generation failed (fail-open) source=%s idx=%d err=%r", source, idx, e)
                 continue
 
             cleaned, verdict = await self._validate_proactive_candidate(
-                raw_reply,
-                channel_id=channel_id,
-                recent_replies=recent_replies,
+                raw_reply, channel_id=channel_id, recent_replies=recent_replies
             )
             display_text = cleaned if cleaned else str(raw_reply or "").strip()
             cand_idx = len(candidates_meta)
@@ -379,17 +453,31 @@ class _ProactivePartsMixin(_ProactivePartsBase):
                 "verdict": verdict,
                 "display_text": display_text,
             })
+            if candidate_selections is not None and current_selection is not None:
+                candidate_selections[cand_idx] = current_selection
             if cleaned:
                 passed.append((cand_idx, cleaned))
-            else:
-                log.warning(
-                    "proactive reply unusable source=%s stage=%s idx=%d verdict=%s raw=%r",
-                    source,
-                    stage,
-                    idx,
-                    verdict,
-                    truncate_text(str(raw_reply or ""), 240),
+                continue
+
+            log.warning(
+                "proactive reply unusable source=%s stage=%s idx=%d verdict=%s raw=%r",
+                source, stage, idx, verdict, truncate_text(str(raw_reply or ""), 240),
+            )
+            if idx + 1 < candidate_count:
+                handled, replacement = await self._try_swap_seed_after_duplicate(
+                    source=source, verdict=verdict, current_seed_ids=current_seed_ids,
+                    tried_seed_ids=tried_seed_ids, on_seed_used=on_seed_used,
+                    next_seed_prompt_fn=next_seed_prompt_fn,
                 )
+                if handled:
+                    if replacement is None:
+                        break
+                    current_selection = replacement
+                    current_prompt = replacement.prompt
+                    current_seed_ids = [str(s).strip() for s in replacement.seed_ids if str(s or "").strip()]
+                    prompt_with_suffix = append_chat_reply_output_suffix(current_prompt)
+                    retry_prompt = build_output_only_retry_prompt(current_prompt)
+                    swapped_seed = True
 
         return candidates_meta, passed
 
@@ -401,7 +489,18 @@ class _ProactivePartsMixin(_ProactivePartsBase):
         source: str,
         channel_id: int | None = None,
         recent_replies: list[str] | None = None,
+        initial_seed_ids: Sequence[str] | None = None,
+        on_seed_used: Callable[[Sequence[str]], None] | None = None,
+        next_seed_prompt_fn: Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]] | None = None,
+        initial_selection: ProactiveSeedSelection | None = None,
     ) -> str:
+        current_seed_ids = [str(s).strip() for s in (initial_seed_ids or []) if str(s or "").strip()]
+        tried_seed_ids: set[str] = set()
+        if current_seed_ids:
+            if callable(on_seed_used):
+                on_seed_used(current_seed_ids)
+            tried_seed_ids.update(current_seed_ids)
+
         prompt_with_suffix = append_chat_reply_output_suffix(prompt)
         raw_reply = await self._call_model(
             prompt_with_suffix,
@@ -409,30 +508,56 @@ class _ProactivePartsMixin(_ProactivePartsBase):
             num_predict=self._proactive_num_predict(),
             timeout_sec=self._proactive_timeout_sec(),
         )
-        cleaned = await self._sanitize_proactive_reply(raw_reply, channel_id=channel_id, recent_replies=recent_replies)
+        cleaned, verdict = await self._validate_proactive_candidate(
+            raw_reply, channel_id=channel_id, recent_replies=recent_replies
+        )
         if cleaned:
+            with contextlib.suppress(Exception):
+                setattr(self, "_last_proactive_winning_selection", initial_selection)
             return cleaned
 
         log.warning(
-            "proactive reply unusable source=%s stage=initial raw=%r",
-            source,
-            truncate_text(str(raw_reply or ""), 240),
+            "proactive reply unusable source=%s stage=initial verdict=%s raw=%r",
+            source, verdict, truncate_text(str(raw_reply or ""), 240),
         )
 
-        retry_prompt = build_output_only_retry_prompt(prompt)
+        handled, replacement = await self._try_swap_seed_after_duplicate(
+            source=source, verdict=verdict, current_seed_ids=current_seed_ids,
+            tried_seed_ids=tried_seed_ids, on_seed_used=on_seed_used,
+            next_seed_prompt_fn=next_seed_prompt_fn,
+        )
+        if handled:
+            if replacement is None:
+                return ""
+            rep_seed_ids = [str(s).strip() for s in replacement.seed_ids if str(s or "").strip()]
+            if rep_seed_ids and callable(on_seed_used):
+                on_seed_used(rep_seed_ids)
+            retry_prompt = append_chat_reply_output_suffix(replacement.prompt)
+            retry_num_predict = self._proactive_num_predict()
+            retry_stage = "seed_swap"
+            retry_selection: ProactiveSeedSelection | None = replacement
+        else:
+            retry_prompt = build_output_only_retry_prompt(prompt)
+            retry_num_predict = self._proactive_retry_num_predict()
+            retry_stage = "retry"
+            retry_selection = initial_selection
+
         retried = await self._call_model(
             retry_prompt,
             system_prompt=system_prompt,
-            num_predict=self._proactive_retry_num_predict(),
+            num_predict=retry_num_predict,
             timeout_sec=self._proactive_timeout_sec(),
         )
-        cleaned = await self._sanitize_proactive_reply(retried, channel_id=channel_id, recent_replies=recent_replies)
+        cleaned, retry_verdict = await self._validate_proactive_candidate(
+            retried, channel_id=channel_id, recent_replies=recent_replies
+        )
         if cleaned:
+            with contextlib.suppress(Exception):
+                setattr(self, "_last_proactive_winning_selection", retry_selection)
             return cleaned
 
         log.warning(
-            "proactive reply unusable source=%s stage=retry raw=%r",
-            source,
-            truncate_text(str(retried or ""), 240),
+            "proactive reply unusable source=%s stage=%s verdict=%s raw=%r",
+            source, retry_stage, retry_verdict, truncate_text(str(retried or ""), 240),
         )
         return ""

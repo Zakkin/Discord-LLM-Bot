@@ -26,6 +26,7 @@ from front.discord.lifecycle import ollama_chat_lifecycle_base
 from front.discord.lifecycle import ollama_chat_investigate
 from front.discord.lifecycle import ollama_chat_model_call
 from front.discord.reply import reply as ollama_chat_reply
+from front.discord.reply.reply_content_guards import ProactiveContentGuardMixin
 from ollama_bot.ollama_chat_ import ollama_chat_agent
 from front.discord import events as ollama_chat_events
 from front.discord import admin as ollama_chat_admin
@@ -45,6 +46,7 @@ class OllamaChatCog(
     ollama_chat_investigate.OllamaChatInvestigateMixin,
     ollama_chat_model_call.OllamaChatModelCallMixin,
     ollama_chat_reply.OllamaChatReplyMixin,
+    ProactiveContentGuardMixin,
     ollama_chat_agent.OllamaChatAgentMixin,
     ollama_chat_events.OllamaChatEventMixin,
     commands.Cog,
@@ -99,11 +101,17 @@ class OllamaChatCog(
         self._habit_decay_task: asyncio.Task | None = None
         self._emotion_reaction_cooldowns: dict[int, float] = {}
         self._emotion_score_counters: dict[tuple[int, int], int] = {}
+        self._emotion_score_carryover: dict[tuple[int | None, int | None], int] = {}
         self._pending_habit_turns: dict[tuple[int | None, int | None], dict[str, object]] = {}
         self.channel_rate_limit_hits: dict[int, deque[float]] = defaultdict(deque)
         self._passive_channel_message_counts: dict[int, int] = {}
         self._other_channel_message_counts: dict[int, int] = {}
         self._other_channel_force_next_reply_cids: set[int] = set()
+        self._other_channel_force_next_reply_inflight: dict[int, int] = {}
+        self._other_channel_force_next_reply_failure_reasons: dict[int, str] = {}
+        self._other_channel_force_next_reply_armed_at: dict[int, float] = {}
+        self._cancellable_background_llm_tasks: set[asyncio.Task[Any]] = set()
+        self._preempted_background_llm_tasks: set[asyncio.Task[Any]] = set()
         self._other_channel_allowed_cache: dict[int, bool] = {}
         self._message_runtime_cache: dict[int, Any] = {}
         # --- 返答タスクキュー ---

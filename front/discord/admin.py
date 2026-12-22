@@ -8,8 +8,10 @@ from typing import Any, Literal, TYPE_CHECKING, cast
 import discord
 from discord import app_commands
 
-from ollama_bot.common.config_helpers import cfg, cfg_int_set, is_user_command_blocked
+from ollama_bot.common.config_helpers import cfg, cfg_int_set, cfg_primary_channel_id, is_user_command_blocked
+from front.discord.background_llm_control import preempt_background_llm_tasks
 from front.discord.common.discord_helpers import author_id, content
+from front.discord.force_next_reply import record_force_next_reply_armed
 from ollama_bot.common.emotion_helpers import emotion_scoring_enabled
 
 try:
@@ -46,6 +48,10 @@ else:
     _AdminBase = object
 
 log = logging.getLogger("ollama_bot.ollama_chat_.admin")
+
+_NON_OTHER_CHANNEL_NEXT_REPLY_MSG = (
+    "⚠️ このチャンネルは即時返信の対象外です（サブチャンネル以外のチャンネルでは効果がありません）。"
+)
 
 
 def is_bot_admin_user(user_id: int | None) -> bool:
@@ -89,10 +95,8 @@ class OllamaChatAdminMixin(_AdminBase):
             except Exception as e:
                 log.warning("Failed to update presence on bot stop: %r", e)
 
-            # 実行中の背景LLMタスクがあればキャンセル
-            bg_task = getattr(self, "_current_background_llm_task", None)
-            if bg_task is not None and not bg_task.done():
-                bg_task.cancel()
+            # 実行中の背景LLMタスクがあればすべてキャンセル
+            preempt_background_llm_tasks(self, reason="bot_stop")
 
             # 歌唱タスクがあれば中断
             if hasattr(self, "singing_tasks"):
@@ -118,6 +122,17 @@ class OllamaChatAdminMixin(_AdminBase):
         msg = "▶️ **Botの応答機能を起動・再開しました。**\nメッセージ応答および自発発言を再開します。"
         return True, msg
 
+    def _get_admin_channel_kind(self, channel_id: int | None) -> Literal["primary", "other", "none"]:
+        """管理コマンド実行チャンネルの種別（primary / other / none）を返す。"""
+        if not isinstance(channel_id, int) or isinstance(channel_id, bool) or channel_id <= 0:
+            return "none"
+        primary_cid = cfg_primary_channel_id(0)
+        if primary_cid > 0 and channel_id == primary_cid:
+            return "primary"
+        if channel_id in cfg_int_set("OTHER_CHANNEL_IDS"):
+            return "other"
+        return "none"
+
     def set_reply_count_to_max(self, channel_id: int | None = None) -> tuple[list[int], int]:
         """サブチャンネル等の未返信メッセージカウントを上限値に引き上げ、次回レスへの確定返信をセットする。"""
         from ollama_bot.ollama_chat_.ollama_chat_helpers import _get_other_channel_reply_upper_limit, _set_other_channel_message_count_to_max
@@ -134,6 +149,9 @@ class OllamaChatAdminMixin(_AdminBase):
         upper_limit = _get_other_channel_reply_upper_limit()
         for cid in target_cids:
             _set_other_channel_message_count_to_max(self, cid)
+            record_force_next_reply_armed(self, cid)
+
+        preempt_background_llm_tasks(self, reason=f"bot_next_reply:channels={target_cids}")
 
         log.info(
             "Set reply count to max=%d for channels=%s",
@@ -198,6 +216,14 @@ class OllamaChatAdminMixin(_AdminBase):
             if channel_id is None:
                 channel = getattr(interaction, "channel", None)
                 channel_id = getattr(channel, "id", None)
+            channel_kind = self._get_admin_channel_kind(channel_id)
+            if channel_kind != "other":
+                log.info("Ignored /bot %s in non-other channel cid=%s kind=%s", cmd_action, channel_id, channel_kind)
+                await interaction.response.send_message(
+                    _NON_OTHER_CHANNEL_NEXT_REPLY_MSG,
+                    ephemeral=True,
+                )
+                return
             _, upper_limit = self.set_reply_count_to_max(channel_id)
             await interaction.response.send_message(
                 f"⚡ 返信カウントを上限（`{upper_limit}`）に設定しました。次のレスに即座に返信し、その後は通常の設定インターバルに戻ります。",
@@ -299,6 +325,11 @@ class OllamaChatAdminMixin(_AdminBase):
         if channel_id is None:
             channel = getattr(interaction, "channel", None)
             channel_id = getattr(channel, "id", None)
+        channel_kind = self._get_admin_channel_kind(channel_id)
+        if channel_kind != "other":
+            log.info("Ignored /bot_next_reply in non-other channel cid=%s kind=%s", channel_id, channel_kind)
+            await _send_reply(_NON_OTHER_CHANNEL_NEXT_REPLY_MSG)
+            return
         _, upper_limit = self.set_reply_count_to_max(channel_id)
         await _send_reply(
             f"⚡ 返信カウントを上限（`{upper_limit}`）に設定しました。次のレスに即座に返信し、その後は通常の設定インターバルに戻ります。"
@@ -482,6 +513,7 @@ class OllamaChatAdminMixin(_AdminBase):
                         system_prompt="スラング分析AI。指定JSONフォーマットのみを返してください。",
                         schema=schema,
                         model="middle-llm",
+                        think=False,
                         temperature=0.2,
                     ),
                     timeout=15.0,
@@ -496,6 +528,7 @@ class OllamaChatAdminMixin(_AdminBase):
                         model="middle-llm",
                         messages=messages,
                         format=schema,
+                        think=False,
                         temperature=0.2,
                     ),
                     timeout=15.0,
@@ -602,6 +635,14 @@ class OllamaChatAdminMixin(_AdminBase):
                 await message.reply(f"❌ {prefix_tag} このコマンドを実行する権限がありません。（管理者専用）", mention_author=False)
                 return True
             cid = getattr(getattr(message, "channel", None), "id", 0) or 0
+            channel_kind = self._get_admin_channel_kind(cid)
+            if channel_kind != "other":
+                log.info("Ignored !bot %s in non-other channel cid=%s kind=%s", subcommand, cid, channel_kind)
+                await message.reply(
+                    f"⚠️ {prefix_tag} このチャンネルは即時返信の対象外です（サブチャンネル以外のチャンネルでは効果がありません）。",
+                    mention_author=False,
+                )
+                return True
             _, upper_limit = self.set_reply_count_to_max(cid)
             msg = f"⚡ {prefix_tag} 返信カウントを上限（`{upper_limit}`）に設定しました。次のレスに即座に返信し、その後は通常の設定インターバルに戻ります。"
             await message.reply(msg, mention_author=False)

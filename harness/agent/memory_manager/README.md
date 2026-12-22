@@ -127,3 +127,7 @@ harness/agent/
 19. **記憶抽出モジュールの `extractor_parts/` 段階分割（§204）**:
     - `extractor.py` の巨大化を抑止するため、正規化・ハルシネーション/ノイズ/下ネタ/近似重複/未知語/Bot単独主張フィルタ（19関数）を `extractor_parts/filters.py` に、行為者帰属裏付け検査（§78）と記憶出所（provenance）分類（13関数）を `extractor_parts/actor_and_provenance.py` に分割。
     - 依存方向は `filters.py` ← `actor_and_provenance.py` ← `extractor.py` の一方向に限定し、`extractor.py` は全42関数および定数を再エクスポートして既存利用側との完全な後方互換性を維持。
+20. **記憶抽出の冪等化・保存時完全一致重複排除・入れ子 `memories` 正規化（§211）**:
+    - `storage/base.py` に `memory_extraction_markers` テーブルを追加し、`storage/core_store.py`（`has_memory_extraction_marker`, `mark_memory_extraction_done`, `has_exact_memory`）と `extractor_parts/idempotency.py` により、同一発言の重複抽出実行を入口で抑止（正常完了時のみ記録しタイムアウト時は再試行可能）。
+    - 同一ユーザー・同一 `memory_type`・完全一致 `content` の既存記憶および同一抽出ラン内の完全一致重複の保存をスキップ（既存の近似重複判定の範囲は維持）。
+    - トップレベル `memories` が欠落または空の場合に限り `training_candidate.memories` を候補として採用し、発動時は INFO ログを記録（両方ある場合はトップレベル優先）。

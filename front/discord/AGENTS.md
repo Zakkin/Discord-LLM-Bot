@@ -691,6 +691,58 @@
   - `decide_reply_mode` のすべての判定分岐で `[REPLY_MODE] direct=... reason=... gap=... elapsed=... is_direct=...` を `INFO` レベルで出力する。
   - 回帰テスト: `front/discord/tests/test_reply_mode_natural_switching.py`、実 LLM テスト: `front/discord/tests/test_live_llm_discord.py::test_live_llm_reply_mode_natural_switching`。
 
+## §96 `/bot_next_reply` 確定返信フラグの寿命管理とコマンド応答の正直化（§214）
+- **フラグ消費の送信完了時限定と処理中状態管理 (`front/discord/force_next_reply.py`, `cog.py`, `events.py`, `events_parts/reactions_and_profiles_mixin.py`):**
+  - 確定返信フラグ（`_other_channel_force_next_reply_cids`）の破棄は、`front/discord/force_next_reply.py` の `consume_force_next_reply_on_sent`（フラグ通過メッセージが実際に送信完了した時点：`reply_core_sending_parts/sending_mixin.py`・`research_events_parts/sending_mixin.py`・`reply_core_runtime.py`）の 1 箇所のみに限定する。
+  - キュー投入時（`events.py`）では `reset_other_channel_message_count_only` により未返信カウントのみを 0 にリセットし、フラグは破棄せず `mark_force_next_reply_inflight` でチャンネルごとの処理中オーナー（`_other_channel_force_next_reply_inflight[cid] = message_token`）を登録する。処理中の後続非メンション発言は `_should_ignore` を通さず二重通過を抑止する。
+  - 送信未達（例外・タイムアウト `model_timeout` / `research_model_timeout`・意味検査落ち `send_gate_reaction_fallback`・陳腐化ドロップ `stale_reply` / `stale_before_processing`・フック遮断 `hook_blocked`・削除済み対象 `target_deleted`・不明応答スキップ `skipped_unknown_reply`・キャンセル `cancelled` 等）で終了した場合は、`release_force_next_reply_inflight` が処理中状態のみを解除してフラグを残し、理由を判別できる INFO ログ（`TRACE other_channel_decision: cid=%s force_next_reply inflight released without send; flag preserved reason=%s message_id=%s`）を出力する。
+- **送信時リセットからのフラグ破棄分離 (`front/discord/reply/reply_core_runtime.py`):**
+  - `_append_sent_message` の送信後リセットは `reset_other_channel_message_count_only` へ切り替え、自発発言やメンション返信を含む通常送信でカウントは従来どおりリセットしつつ、確定返信フラグは一切破棄しない（なお `harness/agent/orchestrator/proactive_parts/helpers.py` の `reset_other_channel_message_count` は元々カウントのみリセットでフラグ未接触。`ollama_bot/ollama_chat_/ollama_chat_helpers.py` の旧 `_reset_other_channel_message_count` は境界規則上未変更だが `front/discord/` からの呼び出しは全廃）。
+- **コマンド応答の正直化と観測性 (`front/discord/admin.py`, `front/discord/force_next_reply.py`):**
+  - `/bot_next_reply`・`/bot action:next_reply`・`!bot next` 実行時に `_get_admin_channel_kind` で対象チャンネル種別を判定し、`"other"` 以外（`"primary"` / `"none"`）ではフラグを立てずに「このチャンネルは即時返信の対象外です」の旨を応答する（`"other"` のみ従来どおりの応答・フラグ設定）。
+  - フラグ通過返信の送信完了時に INFO ログ `TRACE other_channel_decision: cid=%s force_next_reply reply sent` を 1 回出力する。
+- **遅延・背景タスク競合による不発対策 (`background_llm_control.py`, `force_next_reply.py`, `admin.py`, `events.py`, `events_parts/passive_and_emotion_mixin.py`, `reply/reply_core_sending_parts/sending_mixin.py`, `reply/reply_core_runtime.py`):**
+  - **ステール落ち回避と高優先キュー:** フラグ処理中オーナー（`is_force_next_reply_owner`）の返信は `ReplySendingMixin._is_stale_reply` で陳腐化ドロップを回避（該当時は `TRACE other_channel_decision: cid=%s force_next_reply bypassing stale drop ...` を INFO 出力し、遅延時は `decide_reply_mode` により直接リプライで送信）し、`events.py` のキュー投入も `REPLY_PRIORITY_FORCE`（通常キュー満杯・ブロック時も優先投入）で扱う（通常返信のステール条件・他チャンネル判定条件は不変）。
+  - **背景 LLM タスクのプリエンプションと一時停止:** `front/discord/background_llm_control.py` を新設し、`_maybe_trigger_passive_channel_maintenance` / `_run_passive_channel_maintenance`（`_yield_to_user_replies` と `_bg_llm_lock` 直列化を追加）および `_passive_memory_drain_loop`（`run_preemptible_background_llm_task` 経由で実行し、中断時はループを落とさずジョブを再キュー）をプリエンプション対象に登録する。`/bot_next_reply`（`set_reply_count_to_max`）・`/bot stop`・ユーザー返信キュー投入時に `preempt_background_llm_tasks` で進行中の背景 LLM タスクを即時中断し、さらにフラグ有効中の猶予期間（`FORCE_NEXT_REPLY_BG_PAUSE_SEC`、既定 `300.0` 秒、送信完了で即時解除）は受動メンテナンス・受動記憶抽出ドレインを一時停止する。
+  - **文脈画像キャプションの時間上限:** `enrich_context_turns_with_image_captions` のオンデマンド Vision 呼び出しに `DISCORD_CONTEXT_IMAGE_CAPTION_TIMEOUT_SEC`（既定 `35.0` 秒）および `turn_budget_exceeded()` スキップを追加し、返信前処理での長時間ブロックを防ぐ。
+  - 回帰テスト: `front/discord/tests/test_force_next_reply_lifecycle.py`・`test_context_image_caption.py`、実 LLM テスト: `front/discord/tests/test_live_llm_discord.py::test_live_llm_force_next_reply_end_to_end`（新設 `background_llm_control.py`・`force_next_reply.py` はいずれも `customize_for_github.py` の `"front"` 公開対象に自動包含）。
+
+## §97 Discord 返信の送信前ガード強化（一人称混入・丸写し・簡体字混入, §210 / 計画書節95）
+- **共通純関数モジュール (`front/discord/reply/reply_content_guards.py`):**
+  - `contains_foreign_first_person(text, *, allowed_first_persons)`: 引用符（`「」`/`『』`/`""`）および引用行（`> ...`）を除外した本文に対し、`BOT_FIRST_PERSON` から動的解決した許可一人称以外の強い一人称（`オイラ`・`あたし`・`わし`・`俺`・`僕`・`わたくし`・`私` 等）が文頭・読点後などの主語位置に現れた場合のみ `True` を返す（`僕ら`・`俺たち`・`私立`・`オレンジ`・`ボクシング`・`オイラー` 等は誤検知しない）。
+  - `is_verbatim_echo(text, *, recent_human_texts)`: 空白・句読点・記号を除去して正規化した候補本文が、直近の他者発言のいずれかと完全一致した場合に `True` を返す（§116 の文単位重複ガードは `min_chars=8` のため「うるさいよ。」等の短文丸写しを拾えない点を補完）。
+  - `contains_simplified_chinese(text)`: Shift_JIS（JIS X 0208）に含まれない保守的な簡体字専用コードポイント集合（`词・么・们・让・这・发・过・时・对・现・还・进・远・运・达・门・问・关・认・识・说・话・语・谁` 等）を含む場合に `True` を返す（日本語共有・曖昧字の `国・点・长` 等は対象外）。
+- **両経路への組み込みと既存流儀の維持 (`reply_core_sending.py`, `cog.py`):**
+  - **通常返信経路（`run_semantic_send_gate`）:** 既存の決定ガード群の直後に `foreign_first_person` / `verbatim_echo` / `simplified_chinese` チェックを追加（個別ゲート `REPLY_FOREIGN_FIRST_PERSON_GUARD_ENABLED` / `REPLY_VERBATIM_ECHO_GUARD_ENABLED` / `REPLY_SIMPLIFIED_CHINESE_GUARD_ENABLED`、いずれも既定 `True`。`CHARACTER_DEVIATION_AUTO_WATASHI_REPLACE` 有効時は既存の `私` 自動置換と競合させない）。違反時は `[SEND_GATE] content guard rejected: check=...` を WARNING 記録し、既存の単回再生成・`on_violation` 流儀に従う。
+  - **自発発言経路（`ProactiveContentGuardMixin` → `front/discord/cog.py` の `OllamaChatCog`）:** `OllamaChatCog` の MRO で `OllamaChatAgentMixin` の直前に `ProactiveContentGuardMixin` を配置し、`_sanitize_proactive_reply_with_reason` で親検証通過後に同一の 3 チェックを実行する（`channel_context_cache` から直近人間発言を抽出）。違反時は `[PROACTIVE_GUARD] rejected candidate: check=...` を WARNING 記録し `("", check_name)` を返して既存の候補比較・リトライ・スキップ流儀に従う（境界規則上 `harness/agent/orchestrator/proactive_parts/prompts_mixin.py` 本体は未編集）。
+  - 回帰テスト: `front/discord/tests/test_reply_content_guards.py`、実 LLM テスト: `front/discord/tests/test_live_llm_discord.py::test_live_llm_content_guards_and_regeneration`（`reply_content_guards.py` は `customize_for_github.py` の `"front"` 公開対象に自動包含）。
+
+## §98 Discord 感情スコアリングの繰り越し（キュー滞留時の採点機会保持, §216 / 計画書節97）
+- **背景と目的 (`front/discord/cog.py`, `front/discord/events_parts/base.py`, `front/discord/events_parts/passive_and_emotion_mixin.py`):**
+  - 同一チャンネル×発言者キー `(cid, uid)` の LLM 感情採点（`EMOTION_LLM_SCORE_INTERVAL` 既定3回に1回・`EMOTION_LLM_SCORE_SKIP_PEAK` 既定 `0.20` 以上）で、採点の番が返信キュー滞留（`_reply_queue.qsize() > 0`）と重なってスキップされた際に採点機会が消失する欠陥を修正する。間引き条件・即時ヒューリスティック反映・複合感情の計算と保存および `config_*.py` は不変とする。
+- **繰り越し状態の保持・設定・発動・解除・上限破棄:**
+  - `OllamaChatCog.__init__`（`cog.py`）に非永続の辞書属性 `_emotion_score_carryover: dict[tuple[int | None, int | None], int]` を新設し（`_EventsPartsBase` にも型宣言、`passive_and_emotion_mixin.py` 側では `_get_emotion_score_carryover` で遅延初期化）、チャンネル×発言者単位で経過発言数を保持する。
+  - `_run_emotion_update_for_message` で `llm_scoring=True`（かつ `incoming_scores is None`）のタスクが `queue_size > 0` によりスキップされた場合のみ、キーを繰り越し中に設定（既に繰り越し中なら経過回数をリセットせず維持）し、INFO ログ `TRACE emotion: scoring deferred by queue; carryover set channel=%s author=%s` を記録する（`llm_scoring=False` のタスクでは設定しない）。
+  - `_schedule_emotion_update` では、繰り越し中のキーについてカウンタの回数条件（`count % interval == 0`）を待たずに LLM 採点を予定し（`peak_val >= skip_peak` のピーク条件は従来どおり適用）、発動時は INFO ログ `TRACE emotion: carryover scoring scheduled channel=%s author=%s` を記録する。
+  - 実際に `_update_emotion_state`（`incoming_scores is None`）が実行される時点で繰り越しを解除する。再びキュー滞留で飛んだ場合は維持し、同一キーで `EMOTION_LLM_SCORE_CARRYOVER_MAX_MESSAGES`（コード側既定値 `6`）回分の発言を過ぎても採点できなかった場合は繰り越しを破棄して INFO ログ `TRACE emotion: carryover discarded after max messages channel=%s author=%s (elapsed=%d max=%d)` を記録する。
+  - 回帰テスト: `front/discord/tests/test_llm_call_reduction.py`、実 LLM テスト: `front/discord/tests/test_live_llm_discord.py::test_live_llm_emotion_scoring_carryover_and_composite_update`。
+
+## §99 歌唱のブラウザ格上げ（§224 / 計画書節98）
+- 節98 歌唱のブラウザ格上げ（§224）: 歌詞が直接取得＋DOM パーサで取れない場合に限り、`research_dispatch` の `browser_read_url` で1リクエスト最大1回まで MCP（Chrome）へ格上げする。MuseScore のテンポもページ本文を MCP で読んで抽出する。ブラウザは直列化された共有資源のため、歌唱フローから無制限に呼ばないこと。
+- 実装: `front/discord/commands/sing.py`（`_fetch_page_text_via_browser`・`_BrowserEscalationBudget`・`_try_browser_lyrics_escalation`・`_extract_musescore_song_url`）、回帰テスト: `front/discord/tests/test_sing_browser_escalation.py`。
+
+## §100 リンク要約のブラウザ格上げ（§229 / 計画書節99）
+- 節99 リンク要約のブラウザ格上げ（§229）: 軽量取得で要約が取れなかった URL は、1メッセージ最大1件・X ドメインを除き、research_dispatch の browser_read_url へ格上げする（OLLAMA_LINK_SUMMARY_BROWSER_ESCALATION、既定 True）。ブラウザは直列化された共有資源のため、対象を広げないこと。
+- 実装: `front/discord/common/message_media.py`（`_escalate_failed_link_summary`・`build_message_media_context` の `return_failures=True` 連携・`OLLAMA_LINK_SUMMARY_BROWSER_TIMEOUT_SEC` 既定 `15.0` 秒）、回帰テスト: `front/discord/tests/test_link_escalation.py`。
+
+## §101 意味ガードの検査失敗（§239 / 計画書節100）
+- 節100 意味ガードの検査失敗（§239）: 意味ガードの検査がタイムアウトしたら1回だけ再試行する。再試行も失敗した場合は fail-open を維持するが、inspection unavailable (fail-open) の専用マーカーで必ず数えられる形にする。無言で検査が無効化される状態に戻さないこと。
+- 実装: `front/discord/reply/semantic_guard.py`（`SEMANTIC_GUARD_INSPECTION_RETRY` 既定 `True`・`_is_inspection_timeout_error`・`_call_inspection_llm_with_retry`・`get_semantic_inspection_stats` / `reset_semantic_inspection_stats`・`[SEMANTIC_GUARD] inspection unavailable (fail-open)` WARNING ログ）、回帰テスト: `front/discord/tests/test_semantic_guard_retry.py`。
+
+## §102 返信経路の think 指定と予算内訳（§243 / 計画書節101）
+- 節101 返信経路の think 指定と予算内訳（§243）: 分析・分類系の呼び出しは think=False を明示する（未指定はモデル既定の最重思考になりうる）。ターン予算の超過ログには呼び出し種別の内訳を残し、長時間化の原因を後から追える形を保つ。
+- 実装: `front/discord/turn_budget.py`（`record_turn_budget_call`・`get_turn_budget_call_breakdown`・`format_turn_budget_breakdown`・`turn_budget_call_scope`）、`front/discord/events_parts/reactions_and_profiles_mixin.py`（`[TURN_BUDGET] ... breakdown=%s`）、`front/discord/reply/{reply_core.py,reply_core_model_call.py,reply_core_runtime.py,reply_core_sending.py}`・`front/discord/lifecycle/ollama_chat_model_call.py`・`front/discord/research_events_parts/{decision_mixin.py,generation_mixin.py,sending_mixin.py}`・`front/discord/events.py`・`front/discord/admin.py`・`front/discord/events_parts/prospective_mixin.py`・`front/discord/research_followup.py`、回帰テスト: `front/discord/tests/test_turn_budget_breakdown.py`。
+
 ---
 
 ## 🛠️ 検証手順

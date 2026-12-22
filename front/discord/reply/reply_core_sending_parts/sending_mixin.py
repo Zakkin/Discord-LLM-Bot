@@ -20,6 +20,11 @@ from ollama_bot.ollama_chat_.ollama_chat_helpers import (
     display_name,
     recent_context_items,
 )
+from front.discord.force_next_reply import (
+    consume_force_next_reply_on_sent,
+    is_force_next_reply_owner,
+    record_force_next_reply_failure_reason,
+)
 from front.discord.reply.classifier import decide_reply_mode, is_stale_reply
 from front.discord.reply.feedback_mining import record_bot_sent_message
 from harness.agent.prompt_parser.parser.reply_helpers import _format_reply
@@ -198,6 +203,21 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
         is_direct: bool = False,
     ) -> bool:
         if message is None:
+            return False
+        cid = channel_id(message)
+        if not is_direct and is_force_next_reply_owner(self, cid, message):
+            elapsed_sec = self._calculate_message_elapsed_sec(message)
+            gap = self._calculate_channel_gap(message)
+            eff_elapsed = cfg_float("STALE_REPLY_ELAPSED_THRESHOLD", 120.0)
+            eff_gap = cfg_int("STALE_REPLY_GAP_THRESHOLD", 2)
+            if elapsed_sec > eff_elapsed and gap >= eff_gap:
+                log.info(
+                    "TRACE other_channel_decision: cid=%s force_next_reply bypassing stale drop elapsed_sec=%.1f gap=%d message_id=%s",
+                    cid,
+                    elapsed_sec,
+                    gap,
+                    getattr(message, "id", None),
+                )
             return False
         queue = self._get_channel_context_queue(message)
         bot_user_id = self.bot.user.id if getattr(getattr(self, "bot", None), "user", None) else None
@@ -406,6 +426,7 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
                 elapsed_sec,
                 gap,
             )
+            record_force_next_reply_failure_reason(self, channel_id(message), message, "stale_reply")
             return None
 
         bot_uid = self.bot.user.id if getattr(getattr(self, "bot", None), "user", None) else None
@@ -480,6 +501,7 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
                     getattr(message, "id", None),
                     fallback_emoji,
                 )
+                record_force_next_reply_failure_reason(self, channel_id(message), message, "send_gate_reaction_fallback")
                 return None
             if gate_action == "regenerated":
                 raw_reply = sanitize_generated_reply(
@@ -519,6 +541,7 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
                     raw_reply,
                     emoji,
                 )
+                record_force_next_reply_failure_reason(self, channel_id(message), message, "aizuchi_reaction_only")
                 return None
 
         if self._is_hooks_available():
@@ -536,6 +559,7 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
             )
             if _hook_outcome.blocked:
                 log.warning("[discord] フックにより返信送信を見送り: reason=%s", _hook_outcome.reason)
+                record_force_next_reply_failure_reason(self, channel_id(message), message, "hook_blocked")
                 return None
             raw_reply = _hook_outcome.text
 
@@ -558,6 +582,7 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
                 drop_if_target_deleted=not is_direct,
             )
         except ReplyTargetDeletedError:
+            record_force_next_reply_failure_reason(self, channel_id(message), message, "target_deleted")
             return None
 
         log.info(
@@ -627,6 +652,9 @@ class _ReplySendingPartsMixin(_OllamaChatReplyCoreBase):
             await self._store_bot_utterance(message, raw_reply, reference_note=effective_note)
         except TypeError:
             await self._store_bot_utterance(message, raw_reply)
+
+        if sent is not None and path != "timeout_fallback":
+            consume_force_next_reply_on_sent(self, channel_id(message), message)
 
         if sent is not None and hasattr(self, "_append_sent_message"):
             self._append_sent_message(sent, full_text=raw_reply)

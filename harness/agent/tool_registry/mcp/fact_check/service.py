@@ -8,17 +8,30 @@ import asyncio
 import html
 import logging
 import re
-from typing import Any
-from urllib.parse import quote_plus, unquote, urlparse
+from typing import Any, Literal, overload
+from urllib.parse import quote_plus, unquote, urljoin, urlparse
 
 import json
 from lib.config_utils import cfg
 from lib.discord_utils import DISCORD_MENTION_RE as _DISCORD_MENTION_RE
+from lib.dom_extract import (
+    DomElement,
+    element_text,
+    find_first,
+    find_meta_content,
+    iter_elements,
+    parse_html,
+)
 from lib.media_utils import (
     is_image_url as _is_image_url,
     normalize_hostname as _normalize_hostname,
 )
-from lib.text_utils import _URL_RE, _normalize_url_candidate, extract_urls
+from lib.text_utils import (
+    _URL_RE,
+    _normalize_url_candidate,
+    extract_urls,
+    normalize_x_proxy_url,
+)
 from ollama_bot.common.http_session import get_shared_http_session
 
 from .types import (
@@ -35,6 +48,16 @@ _TWITTER_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobil
 _SOCIAL_REDIRECT_HOSTS = _TWITTER_HOSTS | {"t.co", "pic.x.com"}
 _SOCIAL_MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com", "ton.twimg.com"}
 _INLINE_CONTEXT_MIN_CHARS = 30
+_META_REFRESH_MAX_DELAY_SEC = 10.0
+_META_REFRESH_CONTENT_RE = re.compile(
+    r"^\s*(?P<delay>\d+(?:\.\d+)?)?\s*[;,]\s*url\s*=\s*(?P<url>.+?)\s*$",
+    flags=re.IGNORECASE,
+)
+_META_TAG_RE = re.compile(r"<meta\b([^>]*)>", flags=re.IGNORECASE | re.DOTALL)
+_HTML_ATTR_RE = re.compile(
+    r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""",
+    flags=re.DOTALL,
+)
 
 
 def looks_like_url_only_text(text: str) -> bool:
@@ -223,6 +246,10 @@ async def _fetch_twitter_status_context(url: str, *, timeout_sec: float) -> dict
         resolved = candidate
         if _normalize_hostname(candidate) in {"t.co", "pic.x.com"}:
             resolved = await _resolve_short_url(candidate, timeout_sec=timeout_sec) or candidate
+        normalized_resolved = normalize_x_proxy_url(resolved)
+        if normalized_resolved != resolved:
+            log.debug("x proxy url normalized: %s -> %s", resolved, normalized_resolved)
+            resolved = normalized_resolved
         if _is_external_article_url(resolved) and resolved not in seen_urls:
             seen_urls.add(resolved)
             resolved_urls.append(resolved)
@@ -233,7 +260,98 @@ async def _fetch_twitter_status_context(url: str, *, timeout_sec: float) -> dict
     }
 
 
-async def _fetch_link_summary(url: str, *, timeout_sec: float, max_chars: int) -> str | None:
+def _same_http_resource(url_a: str, url_b: str) -> bool:
+    if url_a == url_b:
+        return True
+    try:
+        pa = urlparse(url_a)
+        pb = urlparse(url_b)
+    except Exception:
+        return False
+    return (
+        pa.scheme.lower() == pb.scheme.lower()
+        and pa.netloc.lower() == pb.netloc.lower()
+        and (pa.path or "/") == (pb.path or "/")
+        and pa.params == pb.params
+        and pa.query == pb.query
+    )
+
+
+def _parse_meta_refresh_target(content: str, *, base_url: str) -> str | None:
+    m = _META_REFRESH_CONTENT_RE.match(content or "")
+    if not m:
+        return None
+    delay_raw = m.group("delay")
+    if delay_raw is not None:
+        try:
+            delay_sec = float(delay_raw)
+        except ValueError:
+            return None
+        if delay_sec < 0 or delay_sec > _META_REFRESH_MAX_DELAY_SEC:
+            return None
+
+    raw_target = m.group("url").strip()
+    if len(raw_target) >= 2 and raw_target[0] == raw_target[-1] and raw_target[0] in {"'", '"'}:
+        raw_target = raw_target[1:-1].strip()
+    if not raw_target:
+        return None
+
+    resolved = urljoin(base_url, raw_target).strip()
+    try:
+        parsed = urlparse(resolved)
+    except Exception:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return None
+    if _same_http_resource(base_url, resolved):
+        return None
+    return resolved
+
+
+def _extract_meta_refresh_url(
+    html_text: str,
+    *,
+    base_url: str,
+    dom: DomElement | None = None,
+) -> str | None:
+    candidates: list[str] = []
+    if dom is not None:
+        for elem in iter_elements(dom, tag="meta"):
+            if elem.attrs.get("http-equiv", "").strip().lower() != "refresh":
+                continue
+            content = elem.attrs.get("content", "")
+            if content and content.rstrip().endswith((";", ",")) and "url" in elem.attrs:
+                content = f"{content} url={elem.attrs['url']}"
+            if content:
+                candidates.append(content)
+
+    if not candidates:
+        for tag_match in _META_TAG_RE.finditer(html_text or ""):
+            attrs: dict[str, str] = {}
+            for attr_match in _HTML_ATTR_RE.finditer(tag_match.group(1)):
+                key = attr_match.group(1).lower()
+                val = attr_match.group(2)
+                if val is None:
+                    val = attr_match.group(3)
+                if val is None:
+                    val = attr_match.group(4) or ""
+                attrs.setdefault(key, html.unescape(val))
+            if attrs.get("http-equiv", "").strip().lower() != "refresh":
+                continue
+            content = attrs.get("content", "")
+            if content and content.rstrip().endswith((";", ",")) and "url" in attrs:
+                content = f"{content} url={attrs['url']}"
+            if content:
+                candidates.append(content)
+
+    for content in candidates:
+        target = _parse_meta_refresh_target(content, base_url=base_url)
+        if target:
+            return target
+    return None
+
+
+async def _fetch_link_html(url: str, *, timeout_sec: float) -> str | None:
     headers = {"User-Agent": "discord-ai-bot/1.0"}
     try:
         session = await get_shared_http_session(timeout_sec=timeout_sec, headers=headers)
@@ -243,27 +361,88 @@ async def _fetch_link_summary(url: str, *, timeout_sec: float, max_chars: int) -
             content_type = str(resp.headers.get("Content-Type", "") or "").lower()
             if content_type.startswith("image/"):
                 return None
-            text = await resp.text(errors="ignore")
+            return await resp.text(errors="ignore")
     except Exception as e:
         log.debug("link summary fetch failed: %s", e)
         return None
 
-    title = (
-        _extract_meta_content(text, "og:title")
-        or _extract_meta_content(text, "twitter:title")
-        or _extract_title(text)
-    )
-    description = (
-        _extract_meta_content(text, "og:description")
-        or _extract_meta_content(text, "twitter:description")
-        or _extract_meta_content(text, "description")
-    )
+
+def _extract_link_summary_parts(text: str) -> tuple[str, str, str, DomElement | None]:
+    title = ""
+    description = ""
+    body_fallback = ""
+    dom: DomElement | None = None
+    dom_extracted = False
+    try:
+        dom = parse_html(text)
+        if dom is not None:
+            title = (
+                _clean_text(find_meta_content(dom, "og:title") or "")
+                or _clean_text(find_meta_content(dom, "twitter:title") or "")
+            )
+            if not title:
+                title_el = find_first(dom, tag="title")
+                if title_el is not None:
+                    title = _clean_text(element_text(title_el))
+
+            description = (
+                _clean_text(find_meta_content(dom, "og:description") or "")
+                or _clean_text(find_meta_content(dom, "twitter:description") or "")
+                or _clean_text(find_meta_content(dom, "description") or "")
+            )
+            if not description:
+                body_el = find_first(dom, tag="body")
+                if body_el is not None:
+                    body_fallback = _clean_text(element_text(body_el))
+            dom_extracted = bool(title or description or body_fallback)
+    except Exception as e:
+        log.debug("link summary dom extract failed: %s", e)
+        title = ""
+        description = ""
+        body_fallback = ""
+        dom = None
+
+    if not dom_extracted:
+        title = (
+            _extract_meta_content(text, "og:title")
+            or _extract_meta_content(text, "twitter:title")
+            or _extract_title(text)
+        )
+        description = (
+            _extract_meta_content(text, "og:description")
+            or _extract_meta_content(text, "twitter:description")
+            or _extract_meta_content(text, "description")
+        )
+        if not description:
+            body_fallback = _clean_text(text)
+
+    return title, description, body_fallback, dom
+
+
+async def _fetch_link_summary(url: str, *, timeout_sec: float, max_chars: int) -> str | None:
+    current_url = url
+    text = await _fetch_link_html(current_url, timeout_sec=timeout_sec)
+    if text is None:
+        return None
+
+    title, description, body_fallback, dom = _extract_link_summary_parts(text)
+    if not title and not description:
+        refresh_target = _extract_meta_refresh_url(text, base_url=current_url, dom=dom)
+        if refresh_target:
+            log.debug("link summary meta refresh followed: %s -> %s", current_url, refresh_target)
+            current_url = refresh_target
+            refreshed_text = await _fetch_link_html(current_url, timeout_sec=timeout_sec)
+            if refreshed_text is None:
+                return None
+            title, description, body_fallback, _ = _extract_link_summary_parts(refreshed_text)
+
     if not description:
-        description = _clean_text(text)[:max_chars]
-    else:
+        description = body_fallback
+
+    if description:
         description = description[:max_chars]
 
-    pieces: list[str] = [url]
+    pieces: list[str] = [current_url]
     if title:
         pieces.append(f"タイトル: {title[:120]}")
     if description:
@@ -274,6 +453,10 @@ async def _fetch_link_summary(url: str, *, timeout_sec: float, max_chars: int) -
 
 
 async def _build_url_summary_candidates(url: str, *, timeout_sec: float, max_chars: int) -> list[str]:
+    normalized_url = normalize_x_proxy_url(url)
+    if normalized_url != url:
+        log.debug("x proxy url normalized: %s -> %s", url, normalized_url)
+        url = normalized_url
     status_id = _extract_twitter_status_id(url)
     if status_id:
         context = await _fetch_twitter_status_context(url, timeout_sec=timeout_sec)
@@ -296,13 +479,47 @@ async def _build_url_summary_candidates(url: str, *, timeout_sec: float, max_cha
     return [summary] if summary else []
 
 
+@overload
 async def build_link_summaries_from_text(
     text: str,
     *,
     max_links: int | None = None,
     timeout_sec: float | None = None,
     max_summary_chars: int | None = None,
-) -> list[str]:
+    return_failures: Literal[False] = False,
+) -> list[str]: ...
+
+
+@overload
+async def build_link_summaries_from_text(
+    text: str,
+    *,
+    max_links: int | None = None,
+    timeout_sec: float | None = None,
+    max_summary_chars: int | None = None,
+    return_failures: Literal[True],
+) -> tuple[list[str], list[str]]: ...
+
+
+@overload
+async def build_link_summaries_from_text(
+    text: str,
+    *,
+    max_links: int | None = None,
+    timeout_sec: float | None = None,
+    max_summary_chars: int | None = None,
+    return_failures: bool,
+) -> list[str] | tuple[list[str], list[str]]: ...
+
+
+async def build_link_summaries_from_text(
+    text: str,
+    *,
+    max_links: int | None = None,
+    timeout_sec: float | None = None,
+    max_summary_chars: int | None = None,
+    return_failures: bool = False,
+) -> list[str] | tuple[list[str], list[str]]:
     resolved_max_links = max(int(max_links if max_links is not None else (cfg("OLLAMA_MAX_LINK_SUMMARIES", 2) or 2)), 0)
     resolved_timeout_sec = float(timeout_sec if timeout_sec is not None else (cfg("OLLAMA_MEDIA_FETCH_TIMEOUT_SEC", 5) or 5))
     resolved_max_summary_chars = max(
@@ -311,24 +528,42 @@ async def build_link_summaries_from_text(
     )
 
     if resolved_max_links <= 0 or not should_build_link_summaries(text):
-        return []
+        return ([], []) if return_failures else []
 
-    urls = [u for u in extract_urls(text) if not _is_image_url(u)]
+    raw_urls = [u for u in extract_urls(text) if not _is_image_url(u)]
+    urls: list[str] = []
+    seen_urls: set[str] = set()
+    for raw_url in raw_urls:
+        normalized_url = normalize_x_proxy_url(raw_url)
+        if normalized_url != raw_url:
+            log.debug("x proxy url normalized: %s -> %s", raw_url, normalized_url)
+        if normalized_url not in seen_urls:
+            seen_urls.add(normalized_url)
+            urls.append(normalized_url)
     summaries: list[str] = []
+    failed_urls: list[str] = []
     seen: set[str] = set()
 
     for url in urls[:resolved_max_links]:
+        url_had_summary = False
         for summary in await _build_url_summary_candidates(
             url,
             timeout_sec=resolved_timeout_sec,
             max_chars=resolved_max_summary_chars,
         ):
             normalized = str(summary or "").strip()
-            if not normalized or normalized in seen:
+            if not normalized:
+                continue
+            url_had_summary = True
+            if normalized in seen:
                 continue
             seen.add(normalized)
             summaries.append(normalized)
+        if not url_had_summary:
+            failed_urls.append(url)
 
+    if return_failures:
+        return summaries, failed_urls
     return summaries
 
 

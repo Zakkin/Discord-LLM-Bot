@@ -71,7 +71,7 @@
 - **スレッド書き込み成功時のLLM動的感情理由作文 (`_generate_hutaba_post_emotion_via_llm`):**
   - 固定文字列（「ふたば（img）でとしあきと雑談した」）や定型テンプレ文による更新を完全廃止。
   - スレッドの話題、返信先のとしあきの発言、自分が実際に書き込んだレス本文に基づき、LLM（`HUTABA_POST_EMOTION_SCHEMA`）自身が内的感情（dominant_emotion、scores）とその感情になった具体的な理由（`reason`、句点終わり1文）を動的に作文・反映。
-  - LLM呼び出し失敗時や未接続時は、フォールバックとして `_build_hutaba_post_emotion_reason`（`img`/`may` 両対応）による文脈ベースの動的理由テキストを適用。
+  - LLM呼び出し失敗・タイムアウト・未接続等で LLM 評価（`dict`）が得られない場合は、スコアへの加算・減衰や `dominant_emotion`・`reason` の上書きを一切行わず前回状態を保持する（§215 / 項目71）。
   - 前回の感情の残り火による主要感情（dominant）の食い違い（BAN-144）を防止するため、既存スコアに自然減衰（`decay_factor = 0.75`）を適用した上で感情スコアをマージ・正規化。
 - 感情更新後に `_sync_emotion_presence(force=True)` を実行し、DiscordのPresence/Bioへ即座に反映。
 
@@ -516,7 +516,7 @@
 
 ### 48. 投稿後感情の LLM 生成（`_generate_hutaba_post_emotion_via_llm`）
 
-- 投稿後感情の reason とスコアは LLM 生成が正であり、定型文（`_build_hutaba_post_emotion_reason`）は LLM 失敗時のフォールバック専用とする（§65）。
+- 投稿後感情の reason とスコアは LLM 生成が正であり、LLM 失敗・未取得時は定型文や `joy` 加算で上書きせず前回状態を保持する（§65 / §215 で改訂）。
 - 可用性の判定は `_call_img2chan_ollama_json` が callable かで行う。存在しない属性（`ollama_client` 等）やインスタンス `__dict__` の有無を前提にしたガードを再び入れない。
 - `_call_img2chan_ollama_json` の呼び出しは全箇所で「prompt 位置引数＋purpose キーワード」の形式に統一する。
 - LLM 生成の失敗は WARNING、不採用は INFO で理由を残す（DEBUG に埋めない）。
@@ -618,6 +618,29 @@
     4. `always_quote` キルスイッチ時は従来の最多被返信レス強制合流（`always_quote_forced_merge`）へ戻る。
 - **普通レス化時のキメラ検査連携（§34 連携）:** `adaptive` モードで普通レス化（`adaptive_llm_plain_post` / `adaptive_isolated_to_plain` / `adaptive_tail_immediate_plain`）され `effective_target_reply is None` となった場合、`_img2chan_comment_parrot_reason` セクション8は `find_chimera_sentences(..., plain_post=True)` を呼び出す。これにより単一兄弟レスの話題語に対する自然な普通レス反応を誤棄却せず、異なる2件以上の兄弟レスから非重複固有語（各2語以上）を寄せ集めた複数レス合成キメラのみを `sibling_entity_chimera` として棄却する（単一レス丸パクリはセクション7Aが引き続き遮断）。
 - **回帰テスト:** `front/hutaba/tests/test_hutaba_quote_mode.py` および `front/hutaba/tests/test_hutaba_module.py`（`adaptive` / `always_quote` 両対応）。
+
+### 72. そうだね分析の `confidence` 欠落耐性（§208 / 項目70）
+- **背景と設計方針（項目70 / §208）:** `middle-llm` がそうだね分析 JSON で `confidence` を省略した際、`IMG2CHAN_SOUDANE_ANALYSIS_SCHEMA` の `required` 検証で全件失敗（`OllamaJSONInvalidError: missing required keys: confidence`）となっていた問題を解消する（検証器・ゲートウェイ側は変更せず、スキーマと消費側で受ける）。
+- **スキーマ整合 (`monitor/img2chan_learning.py`):** `IMG2CHAN_SOUDANE_ANALYSIS_SCHEMA` の `required` から `confidence` を外し、`properties["confidence"] = {"type": "number"}` と他5キーの `required` は維持する（subagent 経路・直接呼び出し経路の双方に適用）。
+- **欠落・非数値時の既定値適用とログ (`_analyze_and_store_img2chan_soudane_insight`):** 結果に数値化可能かつ有限な `confidence`（`bool` 除く）がある場合は 0.0〜1.0 にクランプして従来どおり使用し、欠落または数値化不可の場合は新規 config キー `IMG2CHAN_SOUDANE_ANALYSIS_MISSING_CONFIDENCE`（コード側既定値 `0.5`、0.0〜1.0 クランプ、`config_*.py` は変更しない）を適用して INFO ログ `[hutaba] そうだね分析 confidence 欠落のため既定値を適用: url=%s post_no=%s default=%.2f` を1回出力する。`should_store`・最低信頼度・可用性チェック・DB 記録形式は不変。
+- **プロンプト保険 (`_build_img2chan_soudane_analysis_prompt`):** `[出力ルール]` に `confidence`（0.0〜1.0 の自己評価）を1行追加する。
+- **テスト:** モック単体テストおよび `LIVE_LLM_TEST=1` 分離の実 LLM 疎通テストを `front/hutaba/tests/test_soudane_missing_confidence.py` に配置（`front/hutaba/pytest.ini` へ `live_llm` マーカーを宣言）。
+
+### 73. ふたば書き込み後感情のフォールバック `joy` 加算と既定値の廃止（§215 / 項目71）
+- **背景と設計方針（項目71 / §215）:** 書き込み後感情評価（`_generate_hutaba_post_emotion_via_llm`）が失敗・未実施だった際に、`execution_mixin.py` のフォールバックが `joy += 0.30` / `anticipation(or fun) += 0.20` を無条件加算しつつ定型テンプレート文（`_build_hutaba_post_emotion_reason`）で上書きしていたため、減衰（×0.75）との均衡により感情が実質 `joy` に固定されていた問題を解消する。LLM 評価成功時のスコア合成（既存×0.75 減衰、LLM×0.5 加算、dominant 決定、0.25 未満は `neutral`）および感情状態の保存形式・保存先・`config_*.py` は不変。
+- **段階1（フォールバックで感情を動かさない / `monitor/img2chan_posting_parts/execution_mixin.py`）:** LLM 評価が `dict` を返さない（`None`・例外等）場合は、スコアの加算および減衰（×0.75）、`dominant_emotion` 再計算、`reason` 上書き、保存・Presence 同期を行わず前回状態をそのまま保持し、INFO ログ `[hutaba] 書き込み後感情のLLM評価が得られなかったため感情状態を保持: url=%s` を記録する。
+- **段階2（`emotion_state` 非保有経路の `joy` 既定廃止）:** 変更量の既定 `{"joy": 0.3, "fun": 0.2}` と `dominant_emotion="joy"` 固定の理由文生成を廃止し、LLM 評価が `dict` かつ非空 `scores` を含む場合のみ `_update_emotion_state` を呼ぶ（無い場合は呼ばずに保持 INFO ログを記録）。理由文は LLM が返した `reason` のみを使用し、無い場合は理由文を渡さない。
+- **段階3（LLM 経路・補助関数の `joy` 既定是正 / `execution_mixin.py`, `text_guards.py`）:** `_generate_hutaba_post_emotion_via_llm` および `_execute_img2chan_thread_post` の `dominant_emotion` 欠落・不正値時の既定を `"joy"` から `"neutral"` へ変更し、dominant へのフロア（`0.35`）は LLM が非 `neutral` の有効な `dominant_emotion` を実際に返した場合にのみ適用する。`_build_hutaba_post_emotion_reason` の引数 `dominant_emotion` 既定値および空値フォールバックも `"neutral"` へ変更（テンプレート文自体は削除しない）。
+- **テスト:** モック単体テストおよび `LIVE_LLM_TEST=1` 分離の実 LLM 疎通テストを `front/hutaba/tests/test_hutaba_post_emotion_llm.py` に整備。
+
+### 74. ふたばスレパースの DOM 化（§226 / 項目72）
+- 項目72 ふたばスレパースの DOM 化（§226）: parse_img_thread_html は lib/dom_extract.py の DOM 探索を本線とし、正規表現実装は DOM 版が空転した場合のフォールバックとしてのみ残す（WARNING ログ付き）。パース仕様を変える場合は等価性フィクスチャを先に更新すること。
+- **対象・回帰テスト:** `front/hutaba/client/img2channet_parts/10_thread_fetch.py`（`_parse_img_thread_html_dom` 本線 / `_parse_img_thread_html_regex` フォールバック）および `front/hutaba/tests/test_thread_parse_dom.py`。
+
+### 75. そうだね分析のサーキットブレーカ（§238 / 項目74）
+- 項目74 そうだね分析のサーキットブレーカ（§238）: そうだね分析がタイムアウトで連続失敗したら、サーキットブレーカで一定時間分析自体を止める。タイムアウトした投稿は同一セッションで再分析しない。混雑時に分析キューで90秒ずつ消費し続ける形に戻さないこと。
+- **設定キー・挙動 (`front/hutaba/monitor/img2chan_learning.py`):** `IMG2CHAN_SOUDANE_CIRCUIT_BREAKER_FAILURES`（int、既定 `3`）回の連続タイムアウト／接続系エラーで開放（INFO ログ `[hutaba] soudane circuit open`）、`IMG2CHAN_SOUDANE_CIRCUIT_BREAKER_PAUSE_SEC`（float、既定 `600`）秒経過後に再開（INFO ログ `[hutaba] soudane circuit closed`）。成功で連続失敗カウンタをリセットし、スキーマ不整合等の非タイムアウト失敗はカウントしない。タイムアウト投稿および開放中の候補投稿は `thread_state["soudane_circuit_attempted_post_nos"]` に記録し同一監視セッション内での再分析を防止する。
+- **テスト:** `front/hutaba/tests/test_soudane_circuit_breaker.py`（呼び出し制御のみのため実 LLM テスト不要）。
 
 ---
 

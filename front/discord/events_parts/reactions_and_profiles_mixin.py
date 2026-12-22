@@ -31,7 +31,8 @@ from ollama_bot.ollama_chat_.ollama_chat_helpers import (
     _user_valence_improved_for_habit,
     looks_like_feedback_text,
 )
-from front.discord.turn_budget import get_turn_budget_snapshot
+from front.discord.force_next_reply import release_force_next_reply_inflight
+from front.discord.turn_budget import format_turn_budget_breakdown, get_turn_budget_snapshot
 from ollama_bot.ollama_chat_.ollama_chat_types import MessageRuntime
 try:
     from front.discord.passive_memory_queue import PassiveMemoryQueue
@@ -261,12 +262,14 @@ class _EventsReactionsAndProfilesMixin(_EventsPartsBase):
     def _log_turn_budget(self) -> None:
         elapsed_sec, budget_sec, exceeded, skipped_steps = get_turn_budget_snapshot()
         skipped_str = ",".join(skipped_steps) if skipped_steps else "none"
+        breakdown_str = format_turn_budget_breakdown()
         log.info(
-            "[TURN_BUDGET] elapsed_sec=%.1f budget_sec=%.1f exceeded=%s skipped=%s",
+            "[TURN_BUDGET] elapsed_sec=%.1f budget_sec=%.1f exceeded=%s skipped=%s breakdown=%s",
             elapsed_sec,
             budget_sec,
             exceeded,
             skipped_str,
+            breakdown_str,
         )
 
     async def _is_tier_game_start_request(self, message: discord.Message) -> bool:
@@ -443,6 +446,7 @@ class _EventsReactionsAndProfilesMixin(_EventsPartsBase):
                 try:
                     await self._process_queued_message(message, force_response=force_response)
                 finally:
+                    release_force_next_reply_inflight(self, cid, message, reason="worker_exit_without_send")
                     if not force_response and cid is not None:
                         active_cids = getattr(self, "_active_normal_reply_cids", None)
                         if active_cids is not None:

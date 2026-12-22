@@ -33,7 +33,20 @@ from harness.agent.prompt_parser.prompt_manager.history_helpers import (
     safe_message_content,
 )
 from harness.agent.tool_registry.singing_helpers import extract_song_title, is_singing_stop_command
-from ollama_bot.ollama_chat_.ollama_chat_helpers import _cached_other_channel_response_allowed, _get_channel_kind, _infer_feedback_type, _is_force_response_trigger, _is_rate_limited, _looks_like_negative_habit_followup, _looks_like_reactionish_followup, _record_other_channel_message, _reset_other_channel_message_count, _should_ignore, _user_valence_improved_for_habit, looks_like_feedback_text
+from ollama_bot.ollama_chat_.ollama_chat_helpers import _cached_other_channel_response_allowed, _get_channel_kind, _infer_feedback_type, _is_force_response_trigger, _is_rate_limited, _looks_like_negative_habit_followup, _looks_like_reactionish_followup, _record_other_channel_message, _should_ignore, _user_valence_improved_for_habit, looks_like_feedback_text
+from front.discord.background_llm_control import (
+    preempt_background_llm_tasks,
+    run_preemptible_background_llm_task,
+)
+from front.discord.force_next_reply import (
+    has_force_next_reply_flag,
+    is_force_next_reply_inflight,
+    mark_force_next_reply_inflight,
+    record_force_next_reply_failure_reason,
+    release_force_next_reply_inflight,
+    reset_other_channel_message_count_only,
+    should_pause_background_llm_for_force_next_reply,
+)
 from harness.agent.prompt_parser.parser.reply_helpers import (
     _format_reply,
 )
@@ -47,6 +60,7 @@ from front.discord.utils import clean_user_input_text
 from front.discord.turn_budget import (
     clear_turn_budget,
     get_turn_budget_snapshot,
+    record_turn_budget_call,
     resolve_turn_budget_sec,
     start_turn_budget,
 )
@@ -398,7 +412,18 @@ class OllamaChatEventMixin(
             except Exception as e:
                 log.debug("frustration cooldown check skipped: %r", e)
 
-            ignored, ch_kind = _should_ignore(message, bot_user_id, force_response=force_response, cog=self)
+            flag_armed = bool(kind == "other" and not force_response and has_force_next_reply_flag(self, cid))
+            flag_inflight = bool(kind == "other" and not force_response and is_force_next_reply_inflight(self, cid))
+            if flag_inflight:
+                ignored, ch_kind = True, kind
+                log.info(
+                    "TRACE other_channel_decision: cid=%s force_next_reply already in-flight (suppressed duplicate pass message_id=%s)",
+                    cid,
+                    getattr(message, "id", None),
+                )
+            else:
+                ignored, ch_kind = _should_ignore(message, bot_user_id, force_response=force_response, cog=self)
+            passed_by_force_next_reply = bool(flag_armed and not flag_inflight and not ignored)
             log.info(
                 "TRACE on_message: after _should_ignore channel=%s author=%s ignored=%s kind=%s",
                 channel_id(message), a_id, ignored, ch_kind
@@ -444,13 +469,14 @@ class OllamaChatEventMixin(
                 return
 
             # --- 優先度付きキュー管理 ---
-            priority = REPLY_PRIORITY_FORCE if force_response else REPLY_PRIORITY_NORMAL
+            high_priority_reply = bool(force_response or passed_by_force_next_reply)
+            priority = REPLY_PRIORITY_FORCE if high_priority_reply else REPLY_PRIORITY_NORMAL
             max_queue_size = cfg_int("REPLY_QUEUE_MAX_SIZE", 3)
-            # メンション・返信は優先度が高いため、通常制限より多くのキューイングを許容する
+            # メンション・返信・/bot_next_reply は優先度が高いため、通常制限より多くのキューイングを許容する
             max_force_queue_size = max(max_queue_size * 3, 10)
 
             current_qsize = self._reply_queue.qsize()
-            if force_response:
+            if high_priority_reply:
                 if current_qsize >= max_force_queue_size:
                     self._record_unreplied_message(message, bot_user_id=bot_user_id)
                     log.info(
@@ -484,21 +510,32 @@ class OllamaChatEventMixin(
                 priority, current_qsize + 1, channel_id(message), a_id,
             )
 
-            bg_task = getattr(self, "_current_background_llm_task", None)
-            if bg_task is not None and not bg_task.done():
+            if preempt_background_llm_tasks(self, reason=f"user_message:channel={channel_id(message)}") > 0:
                 log.info("TRACE on_message: preempting background LLM task for user message channel=%s", channel_id(message))
-                bg_task.cancel()
 
+            marked_force_inflight = False
             if not force_response and cid is not None:
                 active_cids = getattr(self, "_active_normal_reply_cids", None)
                 if active_cids is not None:
                     active_cids.add(cid)
                 if kind == "other":
-                    _reset_other_channel_message_count(self, cid)
+                    reset_other_channel_message_count_only(self, cid)
                     log.info("TRACE on_message: reset other channel message count on normal reply enqueue cid=%s", cid)
+                    if passed_by_force_next_reply:
+                        marked_force_inflight = mark_force_next_reply_inflight(self, cid, message)
 
             self._reply_queue_seq = getattr(self, "_reply_queue_seq", 0) + 1
-            await self._reply_queue.put((priority, self._reply_queue_seq, message, force_response))
+            try:
+                await self._reply_queue.put((priority, self._reply_queue_seq, message, force_response))
+            except BaseException as put_err:
+                if marked_force_inflight:
+                    release_force_next_reply_inflight(
+                        self,
+                        cid,
+                        message,
+                        reason=f"enqueue_error:{type(put_err).__name__}",
+                    )
+                raise
             refresh_fn = getattr(self, "_refresh_user_reply_done_event", None)
             if callable(refresh_fn):
                 refresh_fn()
@@ -526,13 +563,14 @@ class OllamaChatEventMixin(
             reply_evt.clear()
         turn_budget_started = False
         turn_budget_logged = False
+        cid = channel_id(message)
         try:
             a_id = author_id(message)
-            cid = channel_id(message)
             bot_user_id = self.bot.user.id if self.bot.user else None
             from front.discord.common.bot_identity import is_message_addressed_to_other_bot
             if is_message_addressed_to_other_bot(message, bot_user_id=bot_user_id, bot=self.bot):
                 log.debug("TRACE _process_queued_message: message is addressed to another bot, skipping cid=%s author=%s", cid, a_id)
+                record_force_next_reply_failure_reason(self, cid, message, "addressed_to_other_bot")
                 return
 
             if not force_response and getattr(self, "_is_stale_reply", None) and self._is_stale_reply(message, is_direct=False):
@@ -540,9 +578,11 @@ class OllamaChatEventMixin(
                     "TRACE _process_queued_message: queued message is stale before processing, skipping cid=%s author=%s message_id=%s",
                     cid, a_id, getattr(message, "id", None),
                 )
+                record_force_next_reply_failure_reason(self, cid, message, "stale_before_processing")
                 return
 
             if not self._can_send_to_channel(message, cid):
+                record_force_next_reply_failure_reason(self, cid, message, "cannot_send_to_channel")
                 return
 
             start_turn_budget(resolve_turn_budget_sec())
@@ -552,6 +592,7 @@ class OllamaChatEventMixin(
             try:
                 runtime: MessageRuntime | None = await self._get_or_build_runtime(message)
                 if runtime is None:
+                    record_force_next_reply_failure_reason(self, cid, message, "runtime_none")
                     return
                 turn_budget = {
                     "analyzer": 1,
@@ -575,23 +616,27 @@ class OllamaChatEventMixin(
                         "TRACE on_message: active 20doors unrelated message ignored channel=%s author=%s",
                         cid, a_id,
                     )
+                    record_force_next_reply_failure_reason(self, cid, message, "active_20doors_unrelated")
                     return
                 if getattr(runtime, "is_twenty_doors_reply", False):
                     log.info("TRACE on_message: active 20doors message channel=%s author=%s", cid, a_id)
                     handled = await self._handle_active_20doors_message(message, runtime)
                     log.info("TRACE on_message: active 20doors handled=%s channel=%s author=%s", handled, cid, a_id)
                     if handled:
+                        record_force_next_reply_failure_reason(self, cid, message, "active_20doors_handled")
                         return
                 if channel_umigame_active and not getattr(runtime, "is_umigame_reply", False):
                     log.info(
                         "TRACE on_message: active umigame unrelated message ignored channel=%s author=%s",
                         cid, a_id,
                     )
+                    record_force_next_reply_failure_reason(self, cid, message, "active_umigame_unrelated")
                     return
                 if getattr(runtime, "is_umigame_reply", False):
                     log.info("TRACE on_message: active umigame message channel=%s author=%s", cid, a_id)
                     handled = await self._handle_active_umigame_message(message, runtime)
                     log.info("TRACE on_message: active umigame handled=%s channel=%s author=%s", handled, cid, a_id)
+                    record_force_next_reply_failure_reason(self, cid, message, "active_umigame_handled")
                     return
 
                 incoming_scores: dict[str, float] | None = None
@@ -607,10 +652,14 @@ class OllamaChatEventMixin(
                                 model_name = str(model_getter() or "").strip()
                                 if model_name:
                                     runtime.utility_models_used.add(model_name)
-                            incoming_scores, incoming_appraisal, incoming_reaction = await asyncio.wait_for(
-                                self._score_emotion_with_appraisal(runtime),
-                                timeout=self._emotion_prereply_timeout_sec(),
-                            )
+                            _t0_emotion_pre = time.monotonic()
+                            try:
+                                incoming_scores, incoming_appraisal, incoming_reaction = await asyncio.wait_for(
+                                    self._score_emotion_with_appraisal(runtime),
+                                    timeout=self._emotion_prereply_timeout_sec(),
+                                )
+                            finally:
+                                record_turn_budget_call("emotion_prereply", time.monotonic() - _t0_emotion_pre)
                             emotion_update_scores = incoming_scores
                             emotion_update_appraisal = incoming_appraisal
                         except asyncio.TimeoutError:
@@ -691,9 +740,13 @@ class OllamaChatEventMixin(
                 self._log_llm_call_budget(runtime)
                 self._log_turn_budget()
                 turn_budget_logged = True
+            except asyncio.CancelledError:
+                record_force_next_reply_failure_reason(self, cid, message, "cancelled")
+                raise
             except Exception as e:
                 log.exception("_process_queued_message failed channel=%s author=%s: %s", cid, a_id, e)
                 report_error("events._process_queued_message", e)
+                record_force_next_reply_failure_reason(self, cid, message, f"exception:{type(e).__name__}")
                 if isinstance(e, discord.Forbidden) and getattr(e, "code", None) == 50013:
                     self._mark_channel_no_send(cid)
                     log.warning("[SEND_PERMISSION] recorded no-send channel=%s (50013)", cid)
@@ -701,6 +754,7 @@ class OllamaChatEventMixin(
                     with contextlib.suppress(Exception):
                         await message.reply("AI応答でエラーが発生しました。\n", mention_author=False)
         finally:
+            release_force_next_reply_inflight(self, cid, message, reason="not_sent")
             if turn_budget_started and not turn_budget_logged:
                 with contextlib.suppress(Exception):
                     self._log_turn_budget()
@@ -725,9 +779,29 @@ class OllamaChatEventMixin(
                 return 0.0
         def _is_busy() -> bool:
             fn = getattr(self, "_is_user_reply_busy", None)
-            return bool(fn()) if callable(fn) else False
+            if callable(fn) and fn():
+                return True
+            return should_pause_background_llm_for_force_next_reply(self)
         def _settings() -> dict[str, Any]:
             return {"enabled": cfg_bool("MEMORY_PASSIVE_IDLE_GATE_ENABLED", True), "idle_sec": cfg_float("MEMORY_PASSIVE_IDLE_SEC", 120.0), "max_wait_sec": cfg_float("MEMORY_PASSIVE_MAX_WAIT_SEC", 1800.0), "interval_sec": cfg_float("MEMORY_PASSIVE_DRAIN_INTERVAL_SEC", 20.0)}
         async def _run_job(job: Any) -> None:
-            await self._run_passive_memory_update(job.message, job.cid, user_text=job.user_text, should_update_summary=job.should_update_summary)
+            completed = await run_preemptible_background_llm_task(
+                self,
+                self._run_passive_memory_update(
+                    job.message,
+                    job.cid,
+                    user_text=job.user_text,
+                    should_update_summary=job.should_update_summary,
+                ),
+                label=f"passive_memory:{job.cid}",
+            )
+            if not completed:
+                q = self._passive_memory_queue()
+                if q is not None:
+                    q.enqueue(job)
+                    log.info(
+                        "[PASSIVE_MEMORY] preempted and requeued: channel=%s pending=%d",
+                        job.cid,
+                        len(q),
+                    )
         await passive_memory_drain_loop(self._passive_memory_queue(), run_job=_run_job, is_reply_busy=_is_busy, last_activity_ts_fn=_last_ts, settings_fn=_settings, log=log)

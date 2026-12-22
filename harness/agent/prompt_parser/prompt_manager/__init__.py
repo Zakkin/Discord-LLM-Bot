@@ -101,16 +101,24 @@ from .relationship_prompts import (
 )
 from .retry_prompts import (
     CHAT_REPLY_OUTPUT_SUFFIX,
+    RETRY_GUARD_REASON_DESCRIPTIONS,
+    RETRY_TEMPERATURE_MAX,
+    RETRY_TEMPERATURE_STEP,
+    RetryContext,
     _slim_base_prompt_for_retry,
     build_character_deviation_retry_prompt,
     build_final_reply_extractor_prompt,
     build_output_only_retry_prompt,
     build_parrot_retry_prompt,
+    build_retry_instruction,
+    build_retry_prompt,
     build_role_flip_retry_prompt,
     build_similar_retry_prompt,
     build_time_contradiction_retry_prompt,
     build_unsolicited_victim_blame_retry_prompt,
     build_anti_name_hallucination_retry_prompt,
+    describe_retry_guard_reason,
+    retry_temperature,
 )
 from .board_prompts import (
     HUTABA_POST_EMOTION_SCHEMA,
@@ -182,6 +190,13 @@ from .research_prompts import (
 )
 from .thread_tracker import ConversationThread, ThreadTracker
 from .tool_context import ToolContextManager
+from .injection_registry import (
+    InjectionEntry,
+    PromptInjectionRegistry,
+    append_registered_block,
+    append_registered_lines,
+    deduplicate_prompt_payload,
+)
 
 log = logging.getLogger("harness.agent.prompt_manager")
 
@@ -246,6 +261,8 @@ class PromptManager:
         bot_identity: Optional[BotIdentity] = None,
         tool_registry: Any = None,
         channel_summary: Optional[str] = None,
+        injection_registry: PromptInjectionRegistry | None = None,
+        system_prompt: str = "",
     ) -> tuple[str, list[int], list[str], str, dict[str, Any], dict[str, Any], dict[str, Any]]:
         """ユーザー・チャンネル状況に応じた動的プロンプトを生成する。"""
         mid = getattr(message, "id", None)
@@ -278,6 +295,8 @@ class PromptManager:
             thread_tracker=self.thread_tracker,
             tool_registry=effective_registry,
             channel_summary=effective_channel_summary,
+            injection_registry=injection_registry,
+            system_prompt=system_prompt,
         )
         user_prompt, selected_ids, memory_lines, topic_flow, intent_info, deliberation_info, persona_info = result
         log.info(
@@ -347,6 +366,7 @@ class PromptManager:
         tool_registry: Any = None,
         format_name: str = "markdown",
         include_tools: bool = True,
+        injection_registry: PromptInjectionRegistry | None = None,
     ) -> str:
         """メインチャット返信用の動的システムプロンプトを生成する。
         
@@ -364,15 +384,22 @@ class PromptManager:
         log.info("[prompt-manager] PromptManager.build_system_prompt requested: base_len=%d", len(actual_base or ""))
         base_prompt = build_chat_reply_system_prompt(actual_base)
         if not include_tools:
-            return base_prompt
-
-        if reg is not None:
-            return ToolContextManager.bind_to_system_prompt(
+            result_prompt = base_prompt
+        elif reg is not None:
+            result_prompt = ToolContextManager.bind_to_system_prompt(
                 base_prompt,
                 reg,
                 format_name=format_name,
             )
-        return base_prompt
+        else:
+            result_prompt = base_prompt
+        if injection_registry is not None:
+            injection_registry.register_prompt(
+                result_prompt,
+                role="system",
+                source="PromptManager.build_system_prompt",
+            )
+        return result_prompt
 
     @staticmethod
     def build_fact_check_system_prompt() -> str:
@@ -534,16 +561,24 @@ __all__ = [
     "build_mcp_routing_prompt",
     # retry_prompts
     "CHAT_REPLY_OUTPUT_SUFFIX",
+    "RETRY_GUARD_REASON_DESCRIPTIONS",
+    "RETRY_TEMPERATURE_MAX",
+    "RETRY_TEMPERATURE_STEP",
+    "RetryContext",
     "_slim_base_prompt_for_retry",
     "build_character_deviation_retry_prompt",
     "build_final_reply_extractor_prompt",
     "build_output_only_retry_prompt",
     "build_parrot_retry_prompt",
+    "build_retry_instruction",
+    "build_retry_prompt",
     "build_role_flip_retry_prompt",
     "build_similar_retry_prompt",
     "build_time_contradiction_retry_prompt",
     "build_unsolicited_victim_blame_retry_prompt",
     "build_anti_name_hallucination_retry_prompt",
+    "describe_retry_guard_reason",
+    "retry_temperature",
     # budget
     "_context_max_age_sec",
     "_line_to_turn",
@@ -610,6 +645,12 @@ __all__ = [
     "ThreadTracker",
     # tool_context & MCP
     "ToolContextManager",
+    # injection_registry
+    "InjectionEntry",
+    "PromptInjectionRegistry",
+    "append_registered_block",
+    "append_registered_lines",
+    "deduplicate_prompt_payload",
     # external modules & helpers for backwards compatibility
     "cfg",
     "author_id",

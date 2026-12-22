@@ -253,7 +253,7 @@ builder_prompt = (
 | `auto` | ルール・文脈に基づき最適なモードを自動判別 | `resolve_research_mode` / `detect_reply_research_rules` |
 | `simple_search` | HTTP 直接 Web 検索（DDG Lite POST 最優先・Google等フォールバック） | `_simple_search_dispatch` |
 | `browser_search` | ヘッドレス Chrome (MCP) による動的 Web 検索・ページ本文精査 | `_browser_search_dispatch` |
-| `browser_read_url` | 指定 URL の直接閲覧・本文・タイトル抽出 | `_browser_read_url_dispatch` |
+| `browser_read_url` | 指定 URL の直接閲覧・本文・タイトル抽出（X ステータス URL は syndication 取得優先・失敗時ブラウザフォールバック） | `_browser_read_url_dispatch` |
 | `image_search` | 専用逆画像検索API（SauceNAO / trace.moe）並行呼び出し＋自前ビジョン検証による高精度逆検索（正規化候補・正直な特定判定・構造化ログ完備） | `_image_search_dispatch` (`ImageSearchToolAdapter`) |
 | `x_timeline` | X (x.com) ユーザータイムライン巡回・投稿取得 | `_x_timeline_dispatch` (`front.x`) |
 | `x_search` | X (x.com) キーワード検索・投稿取得 | `_x_search_dispatch` (`front.x`) |

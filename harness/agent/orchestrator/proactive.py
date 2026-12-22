@@ -11,6 +11,7 @@ import random
 import re
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal, TYPE_CHECKING
 
 import discord
@@ -46,6 +47,7 @@ from harness.agent.prompt_parser.prompt_manager.system_prompts import (
 )
 from harness.agent.prompt_parser.prompt_manager.user_interest_logic import format_user_interests_for_prompt
 from harness.agent.tool_registry.web_research.dispatch import research_dispatch
+from harness.agent.orchestrator._activity_helpers import search_bot_activities_safe
 from harness.agent.orchestrator.proactive_parts.helpers import (
     PROACTIVE_CANDIDATE_COMPARE_DETAIL_MAX_CHARS,
     PROACTIVE_CANDIDATE_COMPARE_HEAD_MAX_CHARS,
@@ -80,6 +82,30 @@ from harness.agent.orchestrator.proactive_parts.helpers import (
     select_best_proactive_candidate,
 )
 from harness.agent.orchestrator.proactive_parts.prompts_mixin import _ProactivePartsMixin
+from harness.agent.orchestrator.proactive_parts.seed_cooldown import (
+    DEFAULT_PROACTIVE_RECENT_TOPICS_LIMIT,
+    DEFAULT_PROACTIVE_SEED_COOLDOWN_SEC,
+    DUPLICATE_REJECTION_VERDICTS,
+    PROACTIVE_RECENT_TOPIC_ITEM_MAX_CHARS,
+    PROACTIVE_SEED_USAGE_MAX_ENTRIES,
+    ProactiveSeedSelection,
+    build_proactive_recent_topics_block,
+    dedupe_topic_summaries,
+    extract_topics_from_recent_block,
+    get_proactive_seed_usage,
+    is_seed_in_cooldown,
+    make_episode_seed_id,
+    make_img_thread_seed_id,
+    make_monologue_memory_seed_id,
+    make_topic_hint_seed_id,
+    make_user_interest_seed_id,
+    make_x_post_seed_id,
+    normalize_seed_key,
+    record_proactive_seed_usage,
+    seed_overlaps_recent_topics,
+    select_seeds_with_cooldown,
+    summarize_utterance_to_topic,
+)
 
 log = logging.getLogger("harness.agent.orchestrator.proactive")
 
@@ -282,7 +308,8 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                 for t in valid_turns[-6:]:
                     line_str = str(t.get("line") or "").strip()
                     if not line_str:
-                        name = str(t.get("name") or "User").strip()
+                        default_name = "Bot" if str(t.get("role") or "").lower() == "assistant" else "User"
+                        name = str(t.get("name") or default_name).strip()
                         content = str(t.get("content") or "").strip()
                         line_str = f"{name}: {content}"
                     if line_str:
@@ -375,30 +402,102 @@ class AgentProactiveMixin(_ProactivePartsMixin):
         rule = "※この見出しや以下の会話ログ、分析テキストを直接オウム返し・引用・言及しないでください。チャンネルの空気感や話題の前提知識としてのみ参考にしてください。"
         return "\n".join([header, rule] + parts)
 
-    async def _build_proactive_memory_prompt(
+    def _proactive_seed_cooldown_sec(self) -> float:
+        """自発発言の種クールダウン秒数（PROACTIVE_SEED_COOLDOWN_SEC、既定21600=6時間）を返す。"""
+        return _safe_cfg_float("PROACTIVE_SEED_COOLDOWN_SEC", DEFAULT_PROACTIVE_SEED_COOLDOWN_SEC)
+
+    def _record_proactive_seeds_used(
+        self,
+        seed_ids: Sequence[str],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """自発発言に使用した種ID群の使用時刻を記録する（§212 段階1）。"""
+        ts = time.time() if now is None else float(now)
+        record_proactive_seed_usage(self, seed_ids, now=ts)
+
+    async def _build_proactive_recent_topics_block(
+        self,
+        channel_id: int | None = None,
+        *,
+        limit: int | None = None,
+    ) -> str:
+        """直近の自発発言（既定過去10件）の話題要約一覧を生成プロンプト向けに構築する（§212 段階2）。"""
+        max_items = (
+            max(int(limit), 1)
+            if limit is not None
+            else max(cfg_int("PROACTIVE_RECENT_TOPICS_LIMIT", DEFAULT_PROACTIVE_RECENT_TOPICS_LIMIT), 1)
+        )
+        raw_topics: list[str] = []
+
+        # 1. 明示記録された自発発言トピック（新しい順）
+        recent_topics = getattr(self, "_recent_proactive_topics", None)
+        if isinstance(recent_topics, (list, deque)):
+            for item in reversed(list(recent_topics)):
+                summary = summarize_utterance_to_topic(str(item or ""), is_label=True)
+                if summary:
+                    raw_topics.append(summary)
+
+        # 2. 直近の自発発言キャッシュ（新しい順、話題レベル要約へ圧縮）
+        recent_proactive = getattr(self, "_recent_proactive_replies", None)
+        if isinstance(recent_proactive, (list, deque)):
+            for reply_text in reversed(list(recent_proactive)):
+                summary = summarize_utterance_to_topic(str(reply_text or ""))
+                if summary:
+                    raw_topics.append(summary)
+
+        # 3. 行動台帳（bot_activities: post / reply）から直近履歴を補完（再起動耐性・fail-open）
+        store = getattr(self, "memory_store", None)
+        if store is not None and len(raw_topics) < max_items * 2:
+            try:
+                rows = await search_bot_activities_safe(
+                    store,
+                    persona=cfg_persona_namespace(custom_cfg=cfg),
+                    kinds=["post", "reply"],
+                    limit=max(max_items * 2, 20),
+                )
+                for row in rows:
+                    summary = summarize_utterance_to_topic(str(row.get("summary") or ""))
+                    if summary:
+                        raw_topics.append(summary)
+            except Exception as e:
+                log.debug("failed to fetch bot_activities for recent proactive topics (fail-open): %r", e)
+
+        # 4. チャンネルキャッシュ内のBot発言で不足分を補完
+        if len(raw_topics) < max_items:
+            try:
+                for utt in self._get_recent_assistant_utterances(channel_id=channel_id, limit=max_items):
+                    summary = summarize_utterance_to_topic(utt)
+                    if summary:
+                        raw_topics.append(summary)
+            except Exception as e:
+                log.debug("failed to extract assistant utterances for recent topics (fail-open): %r", e)
+
+        return build_proactive_recent_topics_block(raw_topics, max_items=max_items)
+
+    async def _fetch_proactive_memory_seeds(
         self,
         channel_id: int | None = None,
         guild_id: int | None = None,
-        channel_context_block: str = "",
-    ) -> str:
-        if not channel_context_block and channel_id is not None:
-            channel_context_block = await self._build_proactive_channel_context_block(channel_id, guild_id)
-
-        action_type = random.choices(["chat", "topic"], weights=[0.7, 0.3])[0]
-        if action_type == "topic":
-            base_topic = _build_topic_prompt()
-            if channel_context_block:
-                return f"{base_topic}\n\n{channel_context_block}"
-            return base_topic
+    ) -> list[tuple[str, tuple[str, str]]]:
+        """memory ソース用の種候補（recent_topic_hint と会話由来エピソード）を収集する。"""
+        seeds: list[tuple[str, tuple[str, str]]] = []
 
         topic_hint = ""
-        async with self._emotion_lock:
-            topic_hint = str(self.emotion_state.recent_topic_hint or "").strip()
+        if hasattr(self, "_emotion_lock") and hasattr(self, "emotion_state"):
+            async with self._emotion_lock:
+                topic_hint = str(self.emotion_state.recent_topic_hint or "").strip()
         topic_hint = re.sub(r"\s+", " ", topic_hint).strip(" -・\t")
+        if topic_hint:
+            hint_sid = make_topic_hint_seed_id(topic_hint)
+            if hint_sid:
+                seeds.append((hint_sid, ("topic_hint", topic_hint)))
 
-        episodes_summary = ""
         if channel_id is not None and hasattr(self, "memory_store") and self.memory_store:
-            list_ep_fn = getattr(self.memory_store, "list_episodes", None) or getattr(self.memory_store, "list_recent_episodes", None)
+            list_ep_fn = (
+                getattr(self.memory_store, "list_episodes", None)
+                or getattr(self.memory_store, "list_recent_episodes", None)
+            )
             if callable(list_ep_fn):
                 try:
                     res = list_ep_fn(
@@ -409,43 +508,153 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                     )
                     episodes = await _safe_await(res)
                     if isinstance(episodes, list):
-                        summaries: list[str] = []
+                        seen_summaries: set[str] = set()
                         for ep in episodes:
                             if is_proactive_episode(ep):
                                 continue
                             sum_text = str(_episode_field(ep, "summary") or "").strip()
-                            if sum_text and sum_text not in summaries:
-                                summaries.append(sum_text)
-                        if summaries:
-                            episodes_summary = " / ".join(summaries[:2])
+                            if not sum_text or sum_text in seen_summaries:
+                                continue
+                            seen_summaries.add(sum_text)
+                            ep_sid = make_episode_seed_id(ep)
+                            if ep_sid:
+                                seeds.append((ep_sid, ("episode", sum_text)))
                 except Exception as e:
                     log.warning("failed to fetch episodes for proactive prompt: %r", e)
 
-        prompt = "Discordの雑談チャンネルに、会話のきっかけになる自然で短い話題を1つ投げて。"
+        return seeds
+
+    async def _build_proactive_memory_selection(
+        self,
+        *,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        channel_context_block: str = "",
+        recent_topics_block: str | None = None,
+        exclude_seed_ids: set[str] | frozenset[str] = frozenset(),
+        max_seeds: int = 1,
+        force_chat_mode: bool = False,
+        cached_seeds: list[tuple[str, tuple[str, str]]] | None = None,
+    ) -> ProactiveSeedSelection | None:
+        """memory ソースの種をクールダウン付きで選定し、生成プロンプトを組み立てる（§212）。"""
+        if not channel_context_block and channel_id is not None:
+            channel_context_block = await self._build_proactive_channel_context_block(channel_id, guild_id)
+        if recent_topics_block is None:
+            recent_topics_block = await self._build_proactive_recent_topics_block(channel_id=channel_id)
+
+        if not force_chat_mode and not exclude_seed_ids:
+            action_type = random.choices(["chat", "topic"], weights=[0.7, 0.3])[0]
+            if action_type == "topic":
+                parts = [_build_topic_prompt()]
+                if recent_topics_block:
+                    parts.append(recent_topics_block)
+                if channel_context_block:
+                    parts.append(channel_context_block)
+                return ProactiveSeedSelection(
+                    source="memory",
+                    prompt="\n\n".join(parts),
+                    seed_ids=[],
+                )
+
+        seed_pool = (
+            cached_seeds
+            if cached_seeds is not None
+            else await self._fetch_proactive_memory_seeds(channel_id=channel_id, guild_id=guild_id)
+        )
+
+        materials: list[str] = []
+        chosen_seed_ids: list[str] = []
+        topic_label = ""
+        details = ""
+        used_fallback = False
+
+        if seed_pool:
+            selected, used_fallback = select_seeds_with_cooldown(
+                seed_pool,
+                get_proactive_seed_usage(self),
+                now=time.time(),
+                cooldown_sec=self._proactive_seed_cooldown_sec(),
+                limit=max_seeds,
+                exclude_seed_ids=exclude_seed_ids,
+                recent_topic_summaries=extract_topics_from_recent_block(recent_topics_block),
+                seed_text_fn=lambda item: item[1],
+            )
+            if not selected:
+                return None
+            topic_hints = [text for _, (kind, text) in selected if kind == "topic_hint"]
+            episode_texts = [text for _, (kind, text) in selected if kind == "episode"]
+            if topic_hints:
+                materials.append(f"最近気になっている題材: {topic_hints[0]}")
+            if episode_texts:
+                materials.append(f"過去のエピソード・思い出: {' / '.join(episode_texts)}")
+            chosen_seed_ids = [sid for sid, _ in selected]
+            topic_label = selected[0][1][1][:60]
+            details = " / ".join(text for _, (_, text) in selected)
+        elif exclude_seed_ids:
+            return None
+
+        return self._format_proactive_memory_selection(
+            materials=materials,
+            chosen_seed_ids=chosen_seed_ids,
+            topic_label=topic_label,
+            details=details,
+            used_fallback=used_fallback,
+            recent_topics_block=recent_topics_block,
+            channel_context_block=channel_context_block,
+        )
+
+    def _format_proactive_memory_selection(
+        self,
+        *,
+        materials: list[str],
+        chosen_seed_ids: list[str],
+        topic_label: str,
+        details: str,
+        used_fallback: bool,
+        recent_topics_block: str,
+        channel_context_block: str,
+    ) -> ProactiveSeedSelection:
+        prompt = "Discordの雑談チャンネルに、会話のきっかけになる自然で短い新しい話題を1つ投げて。"
         prompt += (
             "\n\n※最重要ルール:\n"
             "あなた自身がこのBot本人です。自分自身やこのAIシステムのことを"
             "『AIちゃん』『AI』『bot』などと第三者目線で語ってはいけません。\n"
             "必ず一人称で、相手に直接話しかける自然なセリフだけを出力してください。"
         )
-
-        materials: list[str] = []
-        if topic_hint:
-            materials.append(f"最近気になっている題材: {topic_hint}")
-        if episodes_summary:
-            materials.append(f"過去のエピソード・思い出: {episodes_summary}")
-
+        if channel_context_block:
+            prompt += f"\n\n{channel_context_block}"
+        if recent_topics_block:
+            prompt += f"\n\n{recent_topics_block}"
         if materials:
             prompt += (
                 "\n\n[内部素材（このラベルや原文の丸写しは出力禁止）]"
                 "\n" + "\n".join(f"- {m}" for m in materials)
-                + "\nこの題材は必要なら自然に言い換えて、セリフ本文だけを出してください。"
+                + "\n※直前の会話ログへの返事や既出話題への言及はせず、必ず上の[内部素材]の話題だけを軸に自然なセリフ本文を出してください。"
             )
+        return ProactiveSeedSelection(
+            source="memory",
+            prompt=prompt,
+            seed_ids=chosen_seed_ids,
+            topic_label=topic_label,
+            details=details,
+            used_cooldown_fallback=used_fallback,
+        )
 
-        if channel_context_block:
-            prompt += f"\n\n{channel_context_block}"
-
-        return prompt
+    async def _build_proactive_memory_prompt(
+        self,
+        channel_id: int | None = None,
+        guild_id: int | None = None,
+        channel_context_block: str = "",
+        recent_topics_block: str | None = None,
+    ) -> str:
+        selection = await self._build_proactive_memory_selection(
+            channel_id=channel_id,
+            guild_id=guild_id,
+            channel_context_block=channel_context_block,
+            recent_topics_block=recent_topics_block,
+            max_seeds=2,
+        )
+        return selection.prompt if selection is not None else ""
 
     def _proactive_num_predict(self) -> int | None:
         configured = cfg_int("AGENT_PROACTIVE_NUM_PREDICT", 0)
@@ -622,7 +831,13 @@ class AgentProactiveMixin(_ProactivePartsMixin):
         channel_id: int | None = None,
         recent_replies: list[str] | None = None,
         guild_id: int | None = None,
+        initial_seed_ids: Sequence[str] | None = None,
+        on_seed_used: Callable[[Sequence[str]], None] | None = None,
+        next_seed_prompt_fn: Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]] | None = None,
+        initial_selection: ProactiveSeedSelection | None = None,
     ) -> str:
+        with contextlib.suppress(Exception):
+            setattr(self, "_last_proactive_winning_selection", initial_selection)
         try:
             compare_enabled = bool(cfg_bool("PROACTIVE_CANDIDATE_COMPARE_ENABLED", True))
             candidate_count = max(
@@ -641,8 +856,13 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                 source=source,
                 channel_id=channel_id,
                 recent_replies=recent_replies,
+                initial_seed_ids=initial_seed_ids,
+                on_seed_used=on_seed_used,
+                next_seed_prompt_fn=next_seed_prompt_fn,
+                initial_selection=initial_selection,
             )
 
+        candidate_selections: dict[int, ProactiveSeedSelection] = {}
         candidates_meta, passed = await self._collect_proactive_candidates(
             prompt,
             system_prompt=system_prompt,
@@ -650,11 +870,21 @@ class AgentProactiveMixin(_ProactivePartsMixin):
             candidate_count=candidate_count,
             channel_id=channel_id,
             recent_replies=recent_replies,
+            initial_seed_ids=initial_seed_ids,
+            on_seed_used=on_seed_used,
+            next_seed_prompt_fn=next_seed_prompt_fn,
+            initial_selection=initial_selection,
+            candidate_selections=candidate_selections,
         )
         if not candidates_meta:
             return ""
         if len(candidates_meta) == 1:
-            return passed[0][1] if passed else ""
+            if passed:
+                chosen_sel = candidate_selections.get(passed[0][0], initial_selection)
+                with contextlib.suppress(Exception):
+                    setattr(self, "_last_proactive_winning_selection", chosen_sel)
+                return passed[0][1]
+            return ""
 
         if not passed:
             await self._record_proactive_candidate_compare(
@@ -667,16 +897,14 @@ class AgentProactiveMixin(_ProactivePartsMixin):
             return ""
 
         chosen_idx, chosen_text = self._choose_proactive_candidate(
-            passed,
-            channel_id=channel_id,
-            recent_replies=recent_replies,
+            passed, channel_id=channel_id, recent_replies=recent_replies
         )
+        chosen_sel = candidate_selections.get(chosen_idx, initial_selection)
+        with contextlib.suppress(Exception):
+            setattr(self, "_last_proactive_winning_selection", chosen_sel)
         await self._record_proactive_candidate_compare(
-            candidates_meta=candidates_meta,
-            chosen=chosen_idx,
-            summary_text=chosen_text,
-            guild_id=guild_id,
-            channel_id=channel_id,
+            candidates_meta=candidates_meta, chosen=chosen_idx,
+            summary_text=chosen_text, guild_id=guild_id, channel_id=channel_id,
         )
         return chosen_text
 
@@ -741,6 +969,260 @@ class AgentProactiveMixin(_ProactivePartsMixin):
             log.info("proactive episode memory stored: source=%s summary=%r", source, summary)
         except Exception as e:
             log.warning("failed to store proactive episode memory: %r", e)
+
+    def _select_proactive_x_seed(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        channel_context_block: str,
+        recent_topics_block: str,
+        exclude_seed_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> ProactiveSeedSelection | None:
+        """Xタイムライン候補からクールダウン外の1件を選びプロンプトを構築する（§212）。"""
+        pairs = [(make_x_post_seed_id(item), dict(item)) for item in items if isinstance(item, dict)]
+        selected, used_fallback = select_seeds_with_cooldown(
+            pairs,
+            get_proactive_seed_usage(self),
+            now=time.time(),
+            cooldown_sec=self._proactive_seed_cooldown_sec(),
+            limit=1,
+            exclude_seed_ids=exclude_seed_ids,
+            recent_topic_summaries=extract_topics_from_recent_block(recent_topics_block),
+            seed_text_fn=lambda item: str(item.get("text") or ""),
+        )
+        if not selected:
+            return None
+        chosen_sid, chosen_item = selected[0]
+        block = format_x_timeline_items_for_prompt([chosen_item], limit=1)
+        if not block:
+            return None
+        prompt = self._build_proactive_x_timeline_prompt(
+            block,
+            channel_context_block=channel_context_block,
+            recent_topics_block=recent_topics_block,
+        )
+        topic_label = summarize_utterance_to_topic(str(chosen_item.get("text") or ""))
+        return ProactiveSeedSelection(
+            source="x",
+            prompt=prompt,
+            seed_ids=[chosen_sid],
+            topic_label=topic_label,
+            details=block,
+            items=[chosen_item],
+            block_text=block,
+            used_cooldown_fallback=used_fallback,
+        )
+
+    def _select_proactive_img_seed(
+        self,
+        threads: Sequence[dict[str, Any]],
+        *,
+        format_func: Callable[[list[dict[str, Any]]], str] | None,
+        channel_context_block: str,
+        recent_topics_block: str,
+        exclude_seed_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> ProactiveSeedSelection | None:
+        """IMG勢いスレッド候補からクールダウン外の1スレを選びプロンプトを構築する（§212）。"""
+        pairs = [(make_img_thread_seed_id(t), dict(t)) for t in threads if isinstance(t, dict)]
+        selected, used_fallback = select_seeds_with_cooldown(
+            pairs,
+            get_proactive_seed_usage(self),
+            now=time.time(),
+            cooldown_sec=self._proactive_seed_cooldown_sec(),
+            limit=1,
+            exclude_seed_ids=exclude_seed_ids,
+            recent_topic_summaries=extract_topics_from_recent_block(recent_topics_block),
+            seed_text_fn=lambda item: f"{item.get('title') or ''} {item.get('text') or ''}",
+        )
+        if not selected:
+            return None
+        chosen_sid, chosen_thread = selected[0]
+        if callable(format_func):
+            block = format_func([chosen_thread])
+        else:
+            block = f"- {chosen_thread.get('text', '')}"
+        if not block:
+            return None
+        prompt = self._build_proactive_img_prompt(
+            block,
+            channel_context_block=channel_context_block,
+            recent_topics_block=recent_topics_block,
+        )
+        raw_title = str(chosen_thread.get("title") or chosen_thread.get("text") or "").strip()
+        topic_label = summarize_utterance_to_topic(raw_title)
+        return ProactiveSeedSelection(
+            source="img",
+            prompt=prompt,
+            seed_ids=[chosen_sid],
+            topic_label=topic_label,
+            details=block,
+            items=[chosen_thread],
+            block_text=block,
+            used_cooldown_fallback=used_fallback,
+        )
+
+    async def _select_proactive_user_interest_seed(
+        self,
+        interests: Sequence[dict[str, Any]],
+        *,
+        channel_context_block: str,
+        recent_topics_block: str,
+        exclude_seed_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> ProactiveSeedSelection | None:
+        """ユーザー関心事候補からクールダウン外の1件を選びプロンプトを構築する（§212）。"""
+        pairs = [(make_user_interest_seed_id(it), dict(it)) for it in interests if isinstance(it, dict)]
+        selected, used_fallback = select_seeds_with_cooldown(
+            pairs,
+            get_proactive_seed_usage(self),
+            now=time.time(),
+            cooldown_sec=self._proactive_seed_cooldown_sec(),
+            limit=1,
+            exclude_seed_ids=exclude_seed_ids,
+            pick_random_fresh=True,
+            recent_topic_summaries=extract_topics_from_recent_block(recent_topics_block),
+            seed_text_fn=lambda item: f"{item.get('topic') or ''} {item.get('detail') or ''}",
+        )
+        if not selected:
+            return None
+        chosen_sid, chosen_interest = selected[0]
+        interest_block = format_user_interests_for_prompt([chosen_interest])
+        if not interest_block:
+            return None
+        prompt = self._build_proactive_user_interest_prompt(
+            interest_block,
+            channel_context_block=channel_context_block,
+            recent_topics_block=recent_topics_block,
+        )
+        if chosen_interest.get("id"):
+            with contextlib.suppress(Exception):
+                await _safe_await(self.memory_store.touch_user_interest(int(chosen_interest["id"])))
+        return ProactiveSeedSelection(
+            source="user_interest",
+            prompt=prompt,
+            seed_ids=[chosen_sid],
+            topic_label=str(chosen_interest.get("topic") or "ユーザー関心事").strip()[:60],
+            details=interest_block,
+            items=[chosen_interest],
+            block_text=interest_block,
+            used_cooldown_fallback=used_fallback,
+        )
+
+    async def _prepare_proactive_non_memory_provider(
+        self,
+        source: str,
+        *,
+        channel_id: int,
+        guild_id: int | None,
+        channel_context_block: str,
+        recent_topics_block: str,
+    ) -> tuple[ProactiveSeedSelection, Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]]] | None:
+        """x / img / user_interest の初期種選択と重複リトライ時の種差し替え関数を構築する（§212）。"""
+        if source == "x":
+            log.info("proactive action: attempting to fetch X timeline")
+            timeline_limit = max(cfg_int("SPONTANEOUS_X_TIMELINE_POSTS", 10), 1)
+            raw_items = await fetch_recent_x_timeline_items(limit=timeline_limit)
+            rotated = rotate_x_timeline_items_for_spontaneous(self, raw_items, limit=timeline_limit)
+            initial = self._select_proactive_x_seed(
+                rotated, channel_context_block=channel_context_block, recent_topics_block=recent_topics_block
+            )
+            if initial is None:
+                raise RuntimeError("empty x timeline")
+            async def _next_x(tried: set[str]) -> ProactiveSeedSelection | None:
+                return self._select_proactive_x_seed(
+                    rotated, channel_context_block=channel_context_block,
+                    recent_topics_block=recent_topics_block, exclude_seed_ids=tried,
+                )
+            log.info("proactive action: successfully built X timeline prompt")
+            return initial, _next_x
+
+        if source == "img":
+            log.info("proactive action: attempting to fetch IMG catalog")
+            from harness.agent.tool_registry.web_research import _img_helper
+            fetch_func = getattr(_img_helper, "fetch_img_top5_threads", None)
+            if not callable(fetch_func):
+                raise RuntimeError("img helper fetch_img_top5_threads not found")
+            raw_threads = await fetch_func(limit=5)
+            if not raw_threads:
+                raise RuntimeError("empty img catalog")
+            format_func = getattr(_img_helper, "format_img_top5_summary", None)
+            initial = self._select_proactive_img_seed(
+                raw_threads, format_func=format_func,
+                channel_context_block=channel_context_block, recent_topics_block=recent_topics_block,
+            )
+            if initial is None:
+                raise RuntimeError("empty img catalog")
+            async def _next_img(tried: set[str]) -> ProactiveSeedSelection | None:
+                return self._select_proactive_img_seed(
+                    raw_threads, format_func=format_func,
+                    channel_context_block=channel_context_block,
+                    recent_topics_block=recent_topics_block, exclude_seed_ids=tried,
+                )
+            log.info("proactive action: successfully built IMG prompt")
+            return initial, _next_img
+
+        if source == "user_interest":
+            log.info("proactive action: attempting to fetch user interests")
+            persona = cfg_persona_namespace(custom_cfg=cfg)
+            fetch_limit = max(cfg_int("PROACTIVE_USER_INTEREST_FETCH_LIMIT", 15), 5)
+            interests = await self.memory_store.list_user_interests(
+                persona=persona,
+                guild_id=guild_id,
+                channel_id=channel_id,
+                limit=fetch_limit,
+                min_interest_level=cfg_float("USER_INTERESTS_MIN_SCORE", 0.3),
+            )
+            if not interests:
+                raise RuntimeError("no user interests found")
+            initial = await self._select_proactive_user_interest_seed(
+                interests, channel_context_block=channel_context_block, recent_topics_block=recent_topics_block
+            )
+            if initial is None:
+                raise RuntimeError("empty user interests block")
+            async def _next_ui(tried: set[str]) -> ProactiveSeedSelection | None:
+                return await self._select_proactive_user_interest_seed(
+                    interests, channel_context_block=channel_context_block,
+                    recent_topics_block=recent_topics_block, exclude_seed_ids=tried,
+                )
+            log.info("proactive action: successfully built user interest prompt")
+            return initial, _next_ui
+
+        return None
+
+    async def _prepare_proactive_memory_provider(
+        self,
+        *,
+        channel_id: int,
+        guild_id: int | None,
+        channel_context_block: str,
+        recent_topics_block: str,
+    ) -> tuple[ProactiveSeedSelection, Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]]]:
+        """memory ソースの初期種選択と重複リトライ時の種差し替え関数を構築する（§212）。"""
+        log.info("proactive action: using memory source")
+        cached_seeds = await self._fetch_proactive_memory_seeds(channel_id=channel_id, guild_id=guild_id)
+        initial = await self._build_proactive_memory_selection(
+            channel_id=channel_id,
+            guild_id=guild_id,
+            channel_context_block=channel_context_block,
+            recent_topics_block=recent_topics_block,
+            max_seeds=1,
+            cached_seeds=cached_seeds,
+        )
+        if initial is None:
+            initial = ProactiveSeedSelection(source="memory", prompt="", seed_ids=[])
+
+        async def _next_memory(tried: set[str]) -> ProactiveSeedSelection | None:
+            return await self._build_proactive_memory_selection(
+                channel_id=channel_id,
+                guild_id=guild_id,
+                channel_context_block=channel_context_block,
+                recent_topics_block=recent_topics_block,
+                exclude_seed_ids=tried,
+                max_seeds=1,
+                force_chat_mode=True,
+                cached_seeds=cached_seeds,
+            )
+
+        return initial, _next_memory
 
     async def _proactive_action(self) -> None:
         if not getattr(self, "is_active", True):
@@ -824,6 +1306,9 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                 channel_id=channel.id,
                 guild_id=guild_id_val,
             )
+            recent_topics_block = await self._build_proactive_recent_topics_block(
+                channel_id=channel.id,
+            )
 
             proactive_system_prompt = build_topic_system_prompt()
             typing_enabled = bool(
@@ -831,116 +1316,71 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                 or cfg_bool("TYPING_INDICATOR_ENABLED", False)
             )
             typing_cm = channel.typing() if typing_enabled else contextlib.nullcontext()
+            active_selection: ProactiveSeedSelection | None = None
             async with typing_cm:
                 source = choose_spontaneous_source()
                 log.info("proactive action starting: chosen source=%s", source)
-                prompt = ""
+                next_seed_fn: Callable[[set[str]], Awaitable[ProactiveSeedSelection | None]] | None = None
 
-                if source == "x":
+                if source in ("x", "img", "user_interest"):
                     try:
-                        log.info("proactive action: attempting to fetch X timeline")
-                        timeline_limit = max(cfg_int("SPONTANEOUS_X_TIMELINE_POSTS", 10), 1)
-                        timeline_items = await fetch_recent_x_timeline_items(limit=timeline_limit)
-                        timeline_items = rotate_x_timeline_items_for_spontaneous(self, timeline_items, limit=timeline_limit)
-                        timeline_block = format_x_timeline_items_for_prompt(timeline_items, limit=timeline_limit)
-                        if not timeline_block:
-                            raise RuntimeError("empty x timeline")
-                        prompt = self._build_proactive_x_timeline_prompt(
-                            timeline_block,
-                            channel_context_block=channel_context_block,
-                        )
-                        log.info("proactive action: successfully built X timeline prompt")
-                    except Exception as e:
-                        log.warning("x proactive prompt failed, fallback to memory: %r", e)
-                        source = "memory"
-
-                if source == "img":
-                    try:
-                        log.info("proactive action: attempting to fetch IMG catalog")
-                        from harness.agent.tool_registry.web_research import _img_helper
-                        fetch_func = getattr(_img_helper, "fetch_img_top5_threads", None)
-                        if callable(fetch_func):
-                            timeline_items = await fetch_func(limit=5)
-                            if not timeline_items:
-                                raise RuntimeError("empty img catalog")
-
-                            format_func = getattr(_img_helper, "format_img_top5_summary", None)
-                            if callable(format_func):
-                                timeline_block = format_func(timeline_items)
-                            else:
-                                timeline_block = "\n".join([f"- {t.get('text', '')}" for t in timeline_items])
-
-                            prompt = self._build_proactive_img_prompt(
-                                timeline_block,
-                                channel_context_block=channel_context_block,
-                            )
-                            log.info("proactive action: successfully built IMG prompt")
-                        else:
-                            raise RuntimeError("img helper fetch_img_top5_threads not found")
-                    except Exception as e:
-                        log.warning("img proactive prompt failed, fallback to memory: %r", e)
-                        source = "memory"
-
-                if source == "user_interest":
-                    try:
-                        log.info("proactive action: attempting to fetch user interests")
-                        persona = cfg_persona_namespace(custom_cfg=cfg)
-                        interests = await self.memory_store.list_user_interests(
-                            persona=persona,
-                            guild_id=guild_id_val,
+                        prepared = await self._prepare_proactive_non_memory_provider(
+                            source,
                             channel_id=channel.id,
-                            limit=5,
-                            min_interest_level=cfg_float("USER_INTERESTS_MIN_SCORE", 0.3),
-                        )
-                        if not interests:
-                            raise RuntimeError("no user interests found")
-
-                        selected_interests = random.sample(interests, min(len(interests), random.randint(1, 2)))
-                        interest_block = format_user_interests_for_prompt(selected_interests)
-                        if not interest_block:
-                            raise RuntimeError("empty user interests block")
-                        prompt = self._build_proactive_user_interest_prompt(
-                            interest_block,
+                            guild_id=guild_id_val,
                             channel_context_block=channel_context_block,
+                            recent_topics_block=recent_topics_block,
                         )
-                        log.info("proactive action: successfully built user interest prompt")
-                        for it in selected_interests:
-                            if it.get("id"):
-                                with contextlib.suppress(Exception):
-                                    await self.memory_store.touch_user_interest(int(it["id"]))
+                        if prepared is None:
+                            raise RuntimeError(f"unsupported source: {source}")
+                        active_selection, next_seed_fn = prepared
                     except Exception as e:
-                        log.warning("user interest proactive prompt failed, fallback to memory: %r", e)
+                        log.warning("%s proactive prompt failed, fallback to memory: %r", source, e)
                         source = "memory"
 
                 if source == "memory":
-                    log.info("proactive action: using memory source")
-                    prompt = await self._build_proactive_memory_prompt(
+                    active_selection, next_seed_fn = await self._prepare_proactive_memory_provider(
                         channel_id=channel.id,
                         guild_id=guild_id_val,
                         channel_context_block=channel_context_block,
+                        recent_topics_block=recent_topics_block,
                     )
 
+                assert active_selection is not None
+                with contextlib.suppress(Exception):
+                    setattr(self, "_last_proactive_winning_selection", None)
                 reply = await self._generate_proactive_reply(
-                    prompt,
+                    active_selection.prompt,
                     system_prompt=proactive_system_prompt,
                     source=source,
                     channel_id=channel.id,
                     guild_id=guild_id_val,
+                    initial_seed_ids=active_selection.seed_ids,
+                    on_seed_used=self._record_proactive_seeds_used,
+                    next_seed_prompt_fn=next_seed_fn,
+                    initial_selection=active_selection,
                 )
                 if not reply and source != "memory":
                     log.warning("proactive reply source=%s was unusable; retrying with memory prompt", source)
                     source = "memory"
-                    prompt = await self._build_proactive_memory_prompt(
+                    active_selection, next_seed_fn = await self._prepare_proactive_memory_provider(
                         channel_id=channel.id,
                         guild_id=guild_id_val,
                         channel_context_block=channel_context_block,
+                        recent_topics_block=recent_topics_block,
                     )
+                    with contextlib.suppress(Exception):
+                        setattr(self, "_last_proactive_winning_selection", None)
                     reply = await self._generate_proactive_reply(
-                        prompt,
+                        active_selection.prompt,
                         system_prompt=proactive_system_prompt,
                         source=source,
                         channel_id=channel.id,
                         guild_id=guild_id_val,
+                        initial_seed_ids=active_selection.seed_ids,
+                        on_seed_used=self._record_proactive_seeds_used,
+                        next_seed_prompt_fn=next_seed_fn,
+                        initial_selection=active_selection,
                     )
                 if not reply:
                     log.warning("proactive action skipped: no usable reply source=%s", source)
@@ -950,6 +1390,12 @@ class AgentProactiveMixin(_ProactivePartsMixin):
             send_succeeded = True
             await self._reset_proactive_failure_backoff(update_attempt_ts=True)
             self._record_proactive_reply(reply)
+            winning_sel = getattr(self, "_last_proactive_winning_selection", None) or active_selection
+            if isinstance(winning_sel, ProactiveSeedSelection) and winning_sel.seed_ids:
+                self._record_proactive_seeds_used(winning_sel.seed_ids)
+            timeline_block = winning_sel.block_text if isinstance(winning_sel, ProactiveSeedSelection) and source in ("img", "x") else ""
+            timeline_items = list(winning_sel.items) if isinstance(winning_sel, ProactiveSeedSelection) and source in ("img", "x") else []
+            interest_block = winning_sel.block_text if isinstance(winning_sel, ProactiveSeedSelection) and source == "user_interest" else ""
             await self._store_proactive_bot_utterance(channel, reply)
             bot_uid = self.bot.user.id if self.bot.user else None
             if hasattr(self, "channel_context_cache") and self.channel_context_cache is not None:
@@ -962,26 +1408,40 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                 except Exception as e:
                     log.warning("failed to record proactive message to thread_tracker: %r", e)
 
-            # エピソード記憶の永続化
+            # エピソード記憶の永続化および直近話題キャッシュへの記録（§212）
             topic_summary_val = ""
             details_val = ""
-            if source in ("img", "x") and "timeline_block" in locals():
+            if source in ("img", "x") and timeline_block:
                 details_val = str(timeline_block or "")
                 first_line = details_val.splitlines()[0] if details_val else ""
-                topic_summary_val = first_line.lstrip("- 【1位】URL: ").strip()[:60]
-            elif source == "user_interest" and "interest_block" in locals():
+                topic_summary_val = (
+                    (winning_sel.topic_label if isinstance(winning_sel, ProactiveSeedSelection) else "")
+                    or first_line.lstrip("- 【1位】URL: ").strip()[:60]
+                )
+            elif source == "user_interest" and interest_block:
                 details_val = str(interest_block or "")
-                topic_summary_val = "ユーザー関心事"
+                topic_summary_val = (
+                    (winning_sel.topic_label if isinstance(winning_sel, ProactiveSeedSelection) else "")
+                    or "ユーザー関心事"
+                )
             elif source == "memory":
-                topic_val_local = ""
-                if "topic_val" in locals():
-                    topic_val_local = str(locals()["topic_val"] or "")
-                elif hasattr(self, "emotion_state") and hasattr(self, "_emotion_lock"):
+                topic_val_local = (
+                    winning_sel.topic_label if isinstance(winning_sel, ProactiveSeedSelection) else ""
+                )
+                if not topic_val_local and hasattr(self, "emotion_state") and hasattr(self, "_emotion_lock"):
                     async with self._emotion_lock:
                         topic_val_local = str(getattr(self.emotion_state, "recent_topic_hint", "") or "").strip()
                 if topic_val_local:
                     topic_summary_val = topic_val_local
-                    details_val = topic_val_local
+                    details_val = (
+                        (winning_sel.details if isinstance(winning_sel, ProactiveSeedSelection) else "")
+                        or topic_val_local
+                    )
+
+            self._record_proactive_topic(
+                topic_summary_val or reply,
+                is_label=bool(topic_summary_val and topic_summary_val != "ユーザー関心事"),
+            )
 
             await self._store_proactive_episode_memory(
                 channel,
@@ -1010,17 +1470,19 @@ class AgentProactiveMixin(_ProactivePartsMixin):
                         })
 
                 pseudo_hint = ""
-                if source == "x" and "timeline_block" in locals():
+                if source == "x" and timeline_block:
                     pseudo_hint = f"(内心のメモ: 直前に自分が振った話題の背景はXタイムラインから拾った: {timeline_block[:800]})"
-                elif source == "img" and "timeline_block" in locals():
+                elif source == "img" and timeline_block:
                     pseudo_hint = f"(内心のメモ: 直前に自分が振った話題の背景はふたばの勢い上位スレッドから拾った: {timeline_block[:800]})"
-                elif source == "user_interest" and "interest_block" in locals():
+                elif source == "user_interest" and interest_block:
                     pseudo_hint = f"(内心のメモ: 直前に自分が振った話題の背景はユーザーの関心事から拾った: {interest_block[:800]})"
                 elif source == "memory":
-                    async with self._emotion_lock:
-                        topic_val = str(self.emotion_state.recent_topic_hint or "").strip()
-                    if topic_val:
-                        pseudo_hint = f"(内心のメモ: 直前に自分が振った話題の背景は最近気になっていた題材から拾った: {topic_val})"
+                    mem_topic = topic_summary_val
+                    if not mem_topic:
+                        async with self._emotion_lock:
+                            mem_topic = str(self.emotion_state.recent_topic_hint or "").strip()
+                    if mem_topic:
+                        pseudo_hint = f"(内心のメモ: 直前に自分が振った話題の背景は最近気になっていた題材から拾った: {mem_topic})"
 
                 if pseudo_hint and channel.id in self.channel_context_cache:
                     turn: dict[str, Any] = {

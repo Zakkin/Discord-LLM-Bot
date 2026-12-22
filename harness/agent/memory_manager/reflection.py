@@ -7,9 +7,38 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from typing import Any
 
 from harness.agent.observation.reflection_evaluator import ReflectionEvaluator
+
+_CONCEPT_BRACKET_RE = re.compile(r"[「」『』()\[\]{}【】<>〈〉《》〔〕\"'`´“”‘’]")
+_CONCEPT_HONORIFIC_RE = re.compile(
+    r"(?:さん|ちゃん|くん|君|様|さま|氏|殿)(?=$|[\s・/／:：,、。のにはがをへとでやも])"
+)
+_BELIEF_BRACKET_SUBJECT_RE = re.compile(
+    r"^(?:\[uid:\d+\]\s*)?[『「]([^』」]{1,40})[』」](?:さん|ちゃん|くん|君|様|さま|氏|殿)?(?:は|が|の|への|へは|にとって|との|とは|には|に対して|に|も)"
+)
+_BELIEF_PLAIN_SUBJECT_RE = re.compile(
+    r"^(?:\[uid:\d+\]\s*)?([^\s、。,\.「『」』]{1,30}?)(?:さん|ちゃん|くん|君|様|さま|氏|殿)(?:は|が|の|への|へは|にとって|との|とは|には|に対して|に|も)"
+)
+_BELIEF_CHANNEL_SUBJECT_RE = re.compile(
+    r"^(?:このチャンネル|チャンネル)(?:では|の|は|が|に|も)"
+)
+_BELIEF_UID_SUBJECT_RE = re.compile(
+    r"^(?:\[uid:(\d+)\]\s*(?:ユーザー|相手)?|ユーザー[（\(]ID:\s*(\d+)[）\)])(?:は|が|の|への|へは|にとって|との|とは|には|に対して|に|も)"
+)
+_BELIEF_GENERIC_SUBJECT_RE = re.compile(
+    r"^(?:(?:対象|この|当該)?ユーザー|(?:会話|対話)?相手|彼|彼女)(?:は|が|の|への|にとって|との|には|に対して|に)"
+)
+_SPECIFIC_TOKEN_RE = re.compile(
+    r"[「『]([^」』]{2,})[」』]|[\u4e00-\u9fff]{2,}|[\u30a0-\u30ff]{2,}|[a-zA-Z0-9_]{2,}"
+)
+_GENERIC_BELIEF_TOKENS: frozenset[str] = frozenset({
+    "理解", "興味", "関心", "傾向", "姿勢", "対応", "方針", "配慮", "尊重", "共感",
+    "意識", "大切", "重視", "経験", "愛着", "関係", "会話", "対話", "話題", "相手",
+    "自然", "適切", "積極", "丁寧", "存在", "特徴", "印象", "認識",
+})
 
 DEFAULT_REFLECTION_SYSTEM_PROMPT = (
     "あなたは会話エージェントの反省器です。"
@@ -37,6 +66,7 @@ def build_reflection_prompt(
     guidance_lines: list[str],
     target_user_name: str | None = None,
     target_user_id: int | str | None = None,
+    existing_beliefs: list[dict[str, Any]] | list[str] | None = None,
 ) -> str:
     prompt_lines: list[str] = [f"以下は{scope_label}の直近の記憶です。"]
     if target_user_name or target_user_id:
@@ -61,6 +91,18 @@ def build_reflection_prompt(
         *guidance_lines,
         "事実の丸写しではなく、今後の応答方針や距離感に効く短い表現にしてください。",
         f"最大{max_beliefs}件。重複した内容はまとめてください。",
+    ])
+    existing_lines = format_existing_beliefs_for_prompt(existing_beliefs)
+    if existing_lines:
+        prompt_lines.extend([
+            "",
+            "【すでに保存済みの信念（既存 concept 一覧）】",
+            *existing_lines,
+            "※上記の既存 concept と同じ概念を言い換えて新しく再生成しないでください。",
+            "※既にある概念は、直近の記憶から『新しい根拠』が明確に追加された場合のみ、既存の concept 名をそのまま使って新たに見つかった根拠件数（evidence_count）の追加として出力してください。",
+            "※新しい根拠や新しい概念が無ければ無理に出力せず、beliefs は空配列 [] にしてください。",
+        ])
+    prompt_lines.extend([
         "",
         *memory_lines,
     ])
@@ -443,3 +485,140 @@ def build_deep_reflection_prompt(
         "【直近の感情の動き（主観）】",
         *emotion_reason_lines,
     ])
+
+
+def normalize_reflection_concept(concept: str) -> str:
+    """belief の concept を空白・括弧・敬称除去および NFKC/小文字化で正規化する。"""
+    raw = unicodedata.normalize("NFKC", str(concept or "")).strip().casefold()
+    if not raw:
+        return ""
+    stripped = _CONCEPT_BRACKET_RE.sub("", raw)
+    stripped = _CONCEPT_HONORIFIC_RE.sub("", stripped)
+    normalized = re.sub(r"\s+", "", stripped)
+    if normalized:
+        return normalized
+    return re.sub(r"\s+", "", raw)
+
+
+def extract_reflection_belief_subject(belief: str) -> str:
+    """belief 本文の先頭から対象（主語）を正規化キーとして抽出する。"""
+    raw = unicodedata.normalize("NFKC", str(belief or "")).strip()
+    if not raw:
+        return ""
+    if _BELIEF_CHANNEL_SUBJECT_RE.match(raw):
+        return "__channel__"
+    m_uid = _BELIEF_UID_SUBJECT_RE.match(raw)
+    if m_uid:
+        uid = m_uid.group(1) or m_uid.group(2) or ""
+        if uid:
+            return f"__uid:{uid}__"
+    m_bracket = _BELIEF_BRACKET_SUBJECT_RE.match(raw)
+    if m_bracket:
+        return normalize_reflection_concept(m_bracket.group(1))
+    m_plain = _BELIEF_PLAIN_SUBJECT_RE.match(raw)
+    if m_plain:
+        return normalize_reflection_concept(m_plain.group(1))
+    return ""
+
+
+def is_same_reflection_subject(
+    existing_belief: str,
+    new_belief: str,
+    *,
+    subject_kind: str,
+    subject_key: str,
+) -> bool:
+    """同一スコープ内の2つの belief が同じ対象（主語）についてのものか判定する。"""
+    subj_old = extract_reflection_belief_subject(existing_belief)
+    subj_new = extract_reflection_belief_subject(new_belief)
+    if subject_kind == "user":
+        if not subj_old or not subj_new:
+            return True
+        if subj_old == subj_new:
+            return True
+        if subj_old.startswith("__uid:") or subj_new.startswith("__uid:"):
+            return True
+        return subj_old in subj_new or subj_new in subj_old
+    return subj_old == subj_new
+
+
+def choose_aggregated_belief_text(existing_belief: str, new_belief: str) -> str:
+    """既存 belief と新規 belief のうち具体的で新しい方を返す（迷う場合は既存を保持）。"""
+    old = str(existing_belief or "").strip()
+    new = str(new_belief or "").strip()
+    if not old:
+        return new
+    if not new or new == old:
+        return old
+
+    old_is_generic = bool(_BELIEF_GENERIC_SUBJECT_RE.match(old))
+    new_is_generic = bool(_BELIEF_GENERIC_SUBJECT_RE.match(new))
+    if not old_is_generic and new_is_generic:
+        return old
+    if old_is_generic and not new_is_generic:
+        return new
+
+    old_compact = re.sub(r"\s+", "", old)
+    new_compact = re.sub(r"\s+", "", new)
+    if old_compact in new_compact and len(new_compact) > len(old_compact):
+        return new
+
+    old_tokens = {
+        tok
+        for m in _SPECIFIC_TOKEN_RE.finditer(old)
+        if (tok := (m.group(1) or m.group(0))) and tok not in _GENERIC_BELIEF_TOKENS
+    }
+    new_tokens = {
+        tok
+        for m in _SPECIFIC_TOKEN_RE.finditer(new)
+        if (tok := (m.group(1) or m.group(0))) and tok not in _GENERIC_BELIEF_TOKENS
+    }
+    if len(new_tokens) >= len(old_tokens) + 2 and len(new_compact) >= len(old_compact) + 6:
+        return new
+    if len(new_compact) >= len(old_compact) + 12 and len(new_tokens) >= len(old_tokens):
+        return new
+    return old
+
+
+def format_existing_beliefs_for_prompt(
+    existing_beliefs: list[dict[str, Any]] | list[str] | None,
+    *,
+    limit: int = 20,
+) -> list[str]:
+    """生成プロンプト注入用に既存 beliefs の concept 一覧を整形する。"""
+    if not existing_beliefs:
+        return []
+    lines: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    max_items = max(1, int(limit))
+    for item in existing_beliefs:
+        if len(lines) >= max_items:
+            break
+        if isinstance(item, str):
+            concept = item.strip()
+            if not concept:
+                continue
+            key = (normalize_reflection_concept(concept), "")
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            lines.append(f"- concept: {concept}")
+            continue
+        if not isinstance(item, dict):
+            continue
+        concept = str(item.get("concept") or "").strip()
+        if not concept:
+            continue
+        belief = str(item.get("belief") or "").strip()
+        key = (normalize_reflection_concept(concept), extract_reflection_belief_subject(belief))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ev_raw = item.get("evidence_count")
+        ev = max(0, int(ev_raw)) if isinstance(ev_raw, (int, float)) else 0
+        snippet = (belief[:56] + "…") if len(belief) > 56 else belief
+        if snippet:
+            lines.append(f"- concept: {concept}（根拠: {ev}件 / 概要: {snippet}）")
+        else:
+            lines.append(f"- concept: {concept}（根拠: {ev}件）")
+    return lines

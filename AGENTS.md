@@ -148,6 +148,51 @@
 
 ---
 
+## 🖼️ §209 Vision キャプションの 413（ゲートウェイ本文上限超過）対策
+
+- **背景:** `llama-gateway`（ポート 8081、`aiohttp.web.Application` 既定 `client_max_size = 1,048,576` バイト）へ Base64 画像をそのまま送信すると、呼び出し側のダウンロード上限（5MB 等）内でも 413 エラーと同一ペイロード再送が発生していた。
+- **送信前の縮小再エンコード（段階2）:** `ollama_bot/common/vision_caption.py` に `_downscale_image_b64(image_b64, *, max_edge, quality)` を設け、長辺が `VISION_DOWNSCALE_MAX_EDGE`（既定 `1280`）を超える画像のみ縮小して JPEG（`VISION_DOWNSCALE_JPEG_QUALITY`、既定 `80`）へ再エンコードする。再エンコード後に Base64 が元より大きくなる場合、デコード失敗時、および Pillow 未導入環境では元の Base64 をそのまま返す（fail-open、`Pillow>=10.0.0` を `requirements.txt` へ追加）。
+- **送信前の本文予算チェック（段階1）:** `_describe_single_image_b64` と `describe_images_b64` の送信直前（縮小後）に、Base64 長合計 + システム/ユーザープロンプト UTF-8 バイト長 + 固定余白（2,048 バイト）で推定本文サイズを算出し、`VISION_MAX_REQUEST_BODY_BYTES`（既定 `950,000`）と比較する。単一画像超過時は送信せず `[vision] image exceeds gateway body budget: est_bytes=%d budget=%d model=%s` を WARNING 記録して空文字を返し、複数画像超過時は末尾から順に落として落とした枚数を WARNING 記録する（全落とし時は未送信）。
+- **不変範囲:** `config_*.py`・`ollama_helpers.chat`・呼び出し側ダウンロード上限・ゲートウェイ側上限・キャプション用プロンプト／`num_ctx` エスカレーション／VRAM 解放フローは変更しない。
+
+---
+
+## 🧠 §211 記憶抽出の重複実行抑止・保存時完全一致重複排除・入れ子 `memories` 正規化
+
+- **背景:** 同一発言に対して短時間に複数回の記憶抽出が走り同種の `conversation_theme` 候補が重複生成された事象、および抽出応答で `memories` がトップレベルではなく `training_candidate` 内に入れ子で返るスキーマ逸脱に対応。
+- **抽出の冪等化（段階1）:** `memory.db`（`harness/agent/memory_manager/storage/base.py`）に `memory_extraction_markers(persona, utterance_key, ...)` テーブルを追加し、`storage/core_store.py`（`has_memory_extraction_marker` / `mark_memory_extraction_done`）と `extractor_parts/idempotency.py` により、`extract_and_store_memory` の入口で発言キー（`source_message_id` 指定時は `msg:{guild}:{channel}:{id}`、未指定時は `(guild_id, channel_id, user_id, 正規化 user_text)` の SHA-256 `txt:{digest}`）を確認し、記録済みなら LLM を呼ばず INFO ログを出してスキップする。マーカーは抽出・保存が例外なく正常完了した時点（保存0件を含む）で記録し、タイムアウト等で未完了の場合は記録せず再試行を許容する（fail-open、`post_reply_handler.py` からは `message.id` を任意引数 `source_message_id` として連携）。
+- **保存時の完全一致チェック（段階2）:** `storage/core_store.py` に `has_exact_memory` を追加し、同一ペルソナ・ギルド・ユーザー・`memory_type`・完全一致 `content` の既存記憶がある候補は保存（および埋め込み生成）をスキップする。同一抽出ラン内の完全一致重複も1件に絞り、既存の近似重複判定（`_is_near_duplicate_memory`）の範囲は変更しない。
+- **入れ子 `memories` の正規化（段階3）:** `extractor_parts/idempotency.py` の `_normalize_extraction_response` を `extract_and_store_memory` の応答パース直後に適用し、トップレベルに `memories` が無い（または空の）場合に限り `training_candidate.memories`（非空リスト）を採用して INFO ログ（`normalized nested training_candidate.memories count=%d`）を残す。トップレベルと入れ子の両方にある場合はトップレベルを優先し入れ子側は無視する。
+- **不変範囲:** 抽出プロンプト、`MEMORY_EXTRACTION_SCHEMA`、`should_store` の解釈、禁止種別、検証ガード、`config_*.py` は変更しない。
+
+---
+
+## 🌱 §212 自発発言の重複生成対策（種のクールダウン・直近話題回避・リトライ時の種差し替え）
+
+- **背景:** 自発発言（`harness/agent/orchestrator/proactive.py` / `monologue.py`）で同一の種（`recent_topic_hint`、重要度上位エピソード、ユーザー関心事、IMG 上位スレ、X 投稿）が繰り返し選ばれ、生成後に重複棄却（BAN-94 / §138）されて LLM 推論資源を浪費し続けていた事象に対応。
+- **種の使用記録とクールダウン（段階1）:** `harness/agent/orchestrator/proactive_parts/seed_cooldown.py` に種ID抽出（`episode:*`, `topic_hint:*`, `user_interest:*`, `img_thread:*`, `x_status:*`/`x_text:*`, `monologue_mem:*`）、使用時刻記録（インスタンス内 `_proactive_seed_usage`、新規 DB 作成なし）、およびクールダウン選定（`select_seeds_with_cooldown`）を追加。`PROACTIVE_SEED_COOLDOWN_SEC`（コード側既定 `21600`＝6時間）以内の使用済み種を除外し、送信済みだけでなく候補生成した種（棄却候補を含む）も記録する。全種クールダウン中の場合は最古使用の種へフォールバックして自発発言を止めない。また `seed_overlaps_recent_topics` により直近話題一覧と2語以上重複する種も他種優先で後回しにし、矛盾プロンプトを防止する。
+- **生成プロンプトへの話題レベル回避情報（段階2）:** `summarize_utterance_to_topic` / `build_proactive_recent_topics_block` および `_build_proactive_recent_topics_block` により、直近の自発発言（`PROACTIVE_RECENT_TOPICS_LIMIT` 既定 `10` 件）を短い話題レベル要約の一覧（`【既に話した話題（再生成の回避）】`）として全ソース（`memory`, `x`, `img`, `user_interest`）のプロンプトへ注入（`monologue.py` へも `【既に話した話題（避ける題材）】` を注入）。背景文脈・既出話題ブロックを今回の新規素材ブロックの前に配置し、直前ログ（Bot 自身の過去発言含む）への誤返信・話題漏れを防止する。
+- **リトライ時の種差し替え（段階3）:** `proactive_parts/prompts_mixin.py`（`_try_swap_seed_after_duplicate` / `_collect_proactive_candidates` / `_generate_single_proactive_reply`）と `proactive.py` のソース別プロバイダにより、重複棄却（`duplicate` / `discussed_topic`）時は段階1の使用記録を更新して未試行の別種へ差し替えて再生成し、差し替え先が無い場合は無駄な追加生成を行わずその回の自発発言を見送る。
+- **不変範囲・対象外:** 既存の文面類似度／台帳話題重複判定の閾値・条件、投稿頻度設定、`config_*.py` は変更しない。ふたば側の独立した自発巡回・レス候補生成機構（`front/hutaba/monitor/img2chan_posting.py` / `patrol_mixin.py`）は別体系のため本変更の対象外（`harness/agent/orchestrator/` の Discord 自発発言・モノローグ共通経路に適用）。
+
+---
+
+## 🪞 §213 内省 beliefs の重複生成対策（既存 belief 集約・既存概念プロンプト注入・新材料なし間引き）
+
+- **背景:** アイドル時間経過後の `_reflection_loop`（30分周期）が新しい記憶が増えていない間も同一24時間窓で毎回内省を実行し（§176 の `ReflectionFailureTracker` は例外失敗時のみスキップ）、生成プロンプトにも既存 beliefs が渡されていなかったため、同一概念の beliefs が言い換えで反復生成され、保存側も `concept`/`belief` 完全一致＋`max(evidence_count)` でしか更新せず `evidence_count` が蓄積されていなかった。
+- **保存時の集約（段階1）:** `harness/agent/memory_manager/reflection.py` に `normalize_reflection_concept`（空白・括弧・敬称除去＋NFKC/小文字化）、`extract_reflection_belief_subject` / `is_same_reflection_subject`（対象主語一致判定）、`choose_aggregated_belief_text`（具体的で新しい方を採用し、迷う場合は既存を保持）を追加し、`storage/learning.py` の `add_reflection` で同一スコープ・正規化概念一致・対象主語一致の既存レコードへ集約 UPDATE（`evidence_count` は `old + max(1, incoming)` で加算）する。集約時は `[reflection] aggregated belief into existing record: ...` を INFO 記録する（`reflections` 保存経路には埋め込み基盤が存在しないため意味的類似は未追加）。
+- **生成側での再生成抑制（段階2）:** `build_reflection_prompt` にオプショナル引数 `existing_beliefs` と `format_existing_beliefs_for_prompt` を追加し、`harness/agent/orchestrator/reflection.py`（`_list_existing_reflections_for_prompt`、上限 `REFLECTION_EXISTING_BELIEFS_LIMIT` 既定 `20`、fail-open）から対象ごとの既存 beliefs（concept 一覧）をプロンプトへ注入して、既知概念の言い換え再生成禁止および新規根拠追加時の既存 concept 再利用を指示する。
+- **新材料なし内省の間引き（段階3）:** `harness/agent/orchestrator/reflection_backoff.py` に `extract_material_keys` と `ReflectionMaterialTracker`（ゲート `REFLECTION_NO_NEW_MATERIAL_BACKOFF_ENABLED`、既定 `True`）を追加し、`orchestrator/reflection.py` の通常内省ターゲットループへ配線する。前回正常完了（検証ガード全棄却の保存0件を含む）時の記憶集合に対して新しい記憶が増えていない（部分集合である、24時間窓スライドによる減少のみを含む）場合は LLM を呼ばず `[REFLECTION_BACKOFF] skip target with no new material: ...` を INFO 記録して間引く（§176 の失敗バックオフは維持）。
+- **不変範囲:** beliefs 検証ガード（`harness/agent/observation/reflection_evaluator.py`）、`config_*.py`、既存 beliefs の一括移行は変更しない。
+
+---
+
+## 🌳 §221 ローカル DOM 抽出の共通化
+
+- §221 ローカル DOM 抽出の共通化: Web ページの HTML からの本文・要素抽出は、新規に正規表現で書かず lib/dom_extract.py（標準ライブラリのみ）を使う。サイト別パーサは「候補セレクタ＋DOM 探索」で組み、文字列の正規表現切り出しは最終フォールバックに限る。
+
+---
+
 ## 🧪 実 LLM（Live LLM）疎通テスト規約
 
 - **2 層検証の原則（モック単体テスト＋実 LLM 問い合わせテスト）:**

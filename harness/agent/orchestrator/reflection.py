@@ -33,7 +33,6 @@ from harness.agent.memory_manager.reflection import (
     build_deep_reflection_prompt,
     build_reflection_memory_lines,
     build_reflection_prompt,
-    is_reflection_belief_valid,
     merge_reflection_rows,
     normalize_reflection_belief,
     resolve_speaker_for_belief,
@@ -42,23 +41,31 @@ from harness.agent.observation.reflection_evaluator import ReflectionEvaluator
 from harness.agent.orchestrator.proactive_parts.helpers import _safe_await
 
 _ReflectionFailureTracker: Any
+_ReflectionMaterialTracker: Any
 _apply_json_only_suffix: Any
+_extract_material_keys: Any
 _reflection_failure_key: Any
 _reflection_material_fingerprint: Any
 try:
     from harness.agent.orchestrator.reflection_backoff import (
         ReflectionFailureTracker as _ImportedReflectionFailureTracker,
+        ReflectionMaterialTracker as _ImportedReflectionMaterialTracker,
         apply_json_only_suffix as _imported_apply_json_only_suffix,
+        extract_material_keys as _imported_extract_material_keys,
         failure_key as _imported_reflection_failure_key,
         material_fingerprint as _imported_reflection_material_fingerprint,
     )
     _ReflectionFailureTracker = _ImportedReflectionFailureTracker
+    _ReflectionMaterialTracker = _ImportedReflectionMaterialTracker
     _apply_json_only_suffix = _imported_apply_json_only_suffix
+    _extract_material_keys = _imported_extract_material_keys
     _reflection_failure_key = _imported_reflection_failure_key
     _reflection_material_fingerprint = _imported_reflection_material_fingerprint
 except Exception:  # バックオフ不能時は従来動作（毎周期再送）
     _ReflectionFailureTracker = None
+    _ReflectionMaterialTracker = None
     _apply_json_only_suffix = None
+    _extract_material_keys = None
     _reflection_failure_key = None
     _reflection_material_fingerprint = None
 
@@ -139,12 +146,57 @@ class AgentReflectionMixin(_AgentReflectionBase):
             if getattr(self, "_current_reflection_task", None) is task:
                 self._current_reflection_task = None
 
+    def _get_reflection_material_tracker(self) -> Any:
+        """インスタンス単位の新材料バックオフトラッカーを遅延初期化して返す。"""
+        if _ReflectionMaterialTracker is None:
+            return None
+        tracker = getattr(self, "_reflection_material_tracker", None)
+        if tracker is None:
+            tracker = _ReflectionMaterialTracker()
+            try:
+                setattr(self, "_reflection_material_tracker", tracker)
+            except Exception:
+                pass
+        return tracker
+
     def _get_reflection_system_prompt(self) -> str:
         prompt = str(cfg("REFLECTION_SYSTEM_PROMPT", DEFAULT_REFLECTION_SYSTEM_PROMPT) or "").strip()
         base = prompt or DEFAULT_REFLECTION_SYSTEM_PROMPT
         if _apply_json_only_suffix is not None:
             return str(_apply_json_only_suffix(base))
         return base
+
+    async def _list_existing_reflections_for_prompt(
+        self,
+        *,
+        persona: str,
+        guild_id: int | None,
+        channel_id: int | None,
+        subject_kind: str,
+        subject_key: str,
+    ) -> list[dict[str, Any]]:
+        """生成プロンプト注入用に、対象スコープの既存 beliefs を fail-open で取得する。"""
+        list_ref_fn = getattr(self.memory_store, "list_reflections", None)
+        if not callable(list_ref_fn):
+            return []
+        try:
+            limit = max(1, int(cfg("REFLECTION_EXISTING_BELIEFS_LIMIT", 20) or 20))
+            raw = await _safe_await(
+                list_ref_fn(
+                    persona=persona,
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    subject_kind=subject_kind,
+                    subject_key=subject_key,
+                    limit=limit,
+                    min_importance=0.0,
+                )
+            )
+            if isinstance(raw, list):
+                return [row for row in raw if isinstance(row, dict)]
+        except Exception as e:
+            log.debug("failed to load existing reflections for prompt: %s", e)
+        return []
 
     async def _get_core_beliefs_for_prompt(self, message: discord.Message) -> list[str]:
         persona = cfg_persona_namespace(custom_cfg=cfg)
@@ -633,36 +685,28 @@ class AgentReflectionMixin(_AgentReflectionBase):
                         "memories": user_memories,
                     })
 
+            material_tracker = self._get_reflection_material_tracker()
             for target in reflection_targets:
+                target_memories = list(target.get("memories") or [])
                 memory_lines = build_reflection_memory_lines(
-                    list(target.get("memories") or []),
+                    target_memories,
                     source_limit=source_limit,
                     user_label_map=user_label_map if target.get("subject_kind") == "agent" else None,
                 )
                 if not memory_lines:
                     continue
 
-                target_user_name = target.get("target_user_name")
-                target_user_id = target.get("target_user_id")
-                prompt = build_reflection_prompt(
-                    memory_lines=memory_lines,
-                    max_beliefs=max_beliefs,
-                    scope_label=str(target.get("scope_label") or "会話"),
-                    guidance_lines=[str(line) for line in (target.get("guidance_lines") or []) if str(line).strip()],
-                    target_user_name=target_user_name,
-                    target_user_id=target_user_id,
-                )
-
                 backoff_key: str | None = None
                 backoff_fingerprint: str | None = None
-                if (
-                    _reflection_failure_tracker is not None
-                    and _reflection_failure_key is not None
-                    and _reflection_material_fingerprint is not None
-                ):
+                if _reflection_failure_key is not None:
                     backoff_key = _reflection_failure_key(
                         reflection_channel_id, target.get("subject_kind"), target.get("subject_key")
                     )
+                if (
+                    _reflection_failure_tracker is not None
+                    and backoff_key is not None
+                    and _reflection_material_fingerprint is not None
+                ):
                     backoff_fingerprint = _reflection_material_fingerprint(memory_lines)
                     if _reflection_failure_tracker.should_skip(backoff_key, backoff_fingerprint):
                         log.info(
@@ -673,6 +717,42 @@ class AgentReflectionMixin(_AgentReflectionBase):
                             backoff_fingerprint,
                         )
                         continue
+
+                material_keys: frozenset[str] | None = None
+                if (
+                    material_tracker is not None
+                    and backoff_key is not None
+                    and _extract_material_keys is not None
+                ):
+                    material_keys = _extract_material_keys(target_memories[:source_limit])
+                    if material_tracker.should_skip(backoff_key, material_keys):
+                        log.info(
+                            "[REFLECTION_BACKOFF] skip target with no new material: channel_id=%s subject_kind=%s subject_key=%s memories_count=%d",
+                            reflection_channel_id,
+                            target.get("subject_kind"),
+                            target.get("subject_key"),
+                            len(target_memories),
+                        )
+                        continue
+
+                target_user_name = target.get("target_user_name")
+                target_user_id = target.get("target_user_id")
+                existing_beliefs = await self._list_existing_reflections_for_prompt(
+                    persona=persona,
+                    guild_id=guild_id,
+                    channel_id=reflection_channel_id,
+                    subject_kind=str(target.get("subject_kind") or "agent"),
+                    subject_key=str(target.get("subject_key") or "core"),
+                )
+                prompt = build_reflection_prompt(
+                    memory_lines=memory_lines,
+                    max_beliefs=max_beliefs,
+                    scope_label=str(target.get("scope_label") or "会話"),
+                    guidance_lines=[str(line) for line in (target.get("guidance_lines") or []) if str(line).strip()],
+                    target_user_name=target_user_name,
+                    target_user_id=target_user_id,
+                    existing_beliefs=existing_beliefs,
+                )
 
                 try:
                     result = await call_ollama_json(
@@ -780,6 +860,13 @@ class AgentReflectionMixin(_AgentReflectionBase):
                         source_window_start=window_start.isoformat(),
                         source_window_end=window_end.isoformat(),
                     )
+
+                if (
+                    material_tracker is not None
+                    and backoff_key is not None
+                    and material_keys is not None
+                ):
+                    material_tracker.record_completed(backoff_key, material_keys)
 
 
 _AgentReflectionMixin = AgentReflectionMixin

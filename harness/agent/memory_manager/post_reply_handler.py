@@ -503,20 +503,24 @@ async def handle_post_reply_memory_and_summary(
                     cfg_fn("MEMORY_EXTRACT_CONTEXT_MAX_TOTAL_CHARS", cfg_fn("MEMORY_LONG_CONTEXT_MAX_TOTAL_CHARS", 5000)) or 5000
                 ),
             ) or trimmed_context_lines
-            extraction_result = await actual_extract_memory_fn(
-                cfg=cfg_fn,
-                store=store,
-                guild_id=guild_id,
-                channel_id=channel_id,
-                user_id=uid,
-                user_text=user_text,
-                assistant_text=assistant_text,
-                context_lines=extract_context_lines,
-                emotion_scores=emotion_scores,
-                emotion_reason=emotion_reason,
-                user_name=raw_user_name,
-                user_display_name=user_disp_name,
-            )
+            extract_kwargs: dict[str, Any] = {
+                "cfg": cfg_fn,
+                "store": store,
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "user_id": uid,
+                "user_text": user_text,
+                "assistant_text": assistant_text,
+                "context_lines": extract_context_lines,
+                "emotion_scores": emotion_scores,
+                "emotion_reason": emotion_reason,
+                "user_name": raw_user_name,
+                "user_display_name": user_disp_name,
+            }
+            source_msg_id = getattr(message, "id", None) if message is not None else None
+            if source_msg_id is not None and actual_extract_memory_fn is _default_extract_and_store_memory:
+                extract_kwargs["source_message_id"] = source_msg_id
+            extraction_result = await actual_extract_memory_fn(**extract_kwargs)
             log.info("[post-reply] Step=extract_memory status=completed elapsed=%.2fs", time.perf_counter() - t0_em)
         except Exception as e:
             log.exception("memory extract failed: %s", e)

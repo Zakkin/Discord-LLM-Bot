@@ -18,7 +18,12 @@ from ollama_bot.common.ollama_helpers import (
 from ollama_bot.ollama_chat_.ollama_chat_texts import build_research_grounded_reply_prompt
 from ollama_bot.common.config_helpers import cfg, cfg_bool, cfg_int
 from ollama_bot.ollama_chat_.ollama_chat_types import MessageRuntime
-from front.discord.turn_budget import record_turn_budget_skip, turn_budget_exceeded
+from front.discord.turn_budget import (
+    format_turn_budget_breakdown,
+    record_turn_budget_skip,
+    turn_budget_call_scope,
+    turn_budget_exceeded,
+)
 from harness.agent.prompt_parser.prompt_manager.research_prompts import (
     append_research_citations as _append_research_citations_fn,
     build_research_context_text,
@@ -349,17 +354,21 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
                 return self._build_img_thread_direct_reply(research_result)
             raise
         if turn_budget_exceeded():
-            log.info("[TURN_BUDGET] skipping retry_guards in research reply due to exceeded turn budget")
+            log.info(
+                "[TURN_BUDGET] skipping retry_guards in research reply due to exceeded turn budget breakdown=%s",
+                format_turn_budget_breakdown(),
+            )
             record_turn_budget_skip("retry_guards")
         else:
-            reply = await self._apply_retry_guards(
-                message,
-                prompt=prompt,
-                reply=reply,
-                last_assistant_text=last_assistant_text,
-                intent_info=intent_info,
-                runtime=runtime,
-            )
+            with turn_budget_call_scope("retry_guards"):
+                reply = await self._apply_retry_guards(
+                    message,
+                    prompt=prompt,
+                    reply=reply,
+                    last_assistant_text=last_assistant_text,
+                    intent_info=intent_info,
+                    runtime=runtime,
+                )
         bot_user_id = runtime.bot_user_id or (getattr(getattr(self, "bot", None), "user", None) and getattr(self.bot.user, "id", None))
         replacement_name = (
             runtime.author_display_name
@@ -384,18 +393,23 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
         if is_topic_opinion and _looks_like_topic_opinion_evasion_reply(cleaned):
             log.warning("topic opinion inquiry evasion reply detected: %r; retrying with explicit guidance", cleaned[:60])
             if turn_budget_exceeded():
-                log.info("[TURN_BUDGET] skipping topic_opinion_retry due to exceeded turn budget")
+                log.info(
+                    "[TURN_BUDGET] skipping topic_opinion_retry due to exceeded turn budget breakdown=%s",
+                    format_turn_budget_breakdown(),
+                )
                 record_turn_budget_skip("topic_opinion_retry")
             else:
                 retry_prompt = _build_topic_opinion_retry_prompt(prompt)
                 try:
-                    retried = await self._call_with_typing(
-                        message,
-                        retry_prompt,
-                        system_prompt=self._reply_system_prompt(),
-                        images=runtime.media.images,
-                        num_predict=self._research_reply_num_predict(),
-                    )
+                    with turn_budget_call_scope("topic_opinion_retry"):
+                        retried = await self._call_with_typing(
+                            message,
+                            retry_prompt,
+                            think=False,
+                            system_prompt=self._reply_system_prompt(),
+                            images=runtime.media.images,
+                            num_predict=self._research_reply_num_predict(),
+                        )
                     if retried:
                         retried_cleaned = sanitize_generated_reply(
                             retried,
@@ -420,18 +434,23 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
                 cleaned[:60],
             )
             if turn_budget_exceeded():
-                log.info("[TURN_BUDGET] skipping consultation_retry due to exceeded turn budget")
+                log.info(
+                    "[TURN_BUDGET] skipping consultation_retry due to exceeded turn budget breakdown=%s",
+                    format_turn_budget_breakdown(),
+                )
                 record_turn_budget_skip("consultation_retry")
             else:
                 retry_prompt = _build_consultation_solution_retry_prompt(prompt, user_text=user_text_val)
                 try:
-                    retried = await self._call_with_typing(
-                        message,
-                        retry_prompt,
-                        system_prompt=self._reply_system_prompt(),
-                        images=runtime.media.images,
-                        num_predict=self._research_reply_num_predict(),
-                    )
+                    with turn_budget_call_scope("consultation_retry"):
+                        retried = await self._call_with_typing(
+                            message,
+                            retry_prompt,
+                            think=False,
+                            system_prompt=self._reply_system_prompt(),
+                            images=runtime.media.images,
+                            num_predict=self._research_reply_num_predict(),
+                        )
                     if retried:
                         retried_cleaned = sanitize_generated_reply(
                             retried,
@@ -453,18 +472,23 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
                 cleaned[:60],
             )
             if turn_budget_exceeded():
-                log.info("[TURN_BUDGET] skipping research_dump_retry due to exceeded turn budget")
+                log.info(
+                    "[TURN_BUDGET] skipping research_dump_retry due to exceeded turn budget breakdown=%s",
+                    format_turn_budget_breakdown(),
+                )
                 record_turn_budget_skip("research_dump_retry")
             else:
                 retry_prompt = _build_research_conversation_retry_prompt(prompt, user_text=user_text_val)
                 try:
-                    retried = await self._call_with_typing(
-                        message,
-                        retry_prompt,
-                        system_prompt=self._reply_system_prompt(),
-                        images=runtime.media.images,
-                        num_predict=self._research_reply_num_predict(),
-                    )
+                    with turn_budget_call_scope("research_dump_retry"):
+                        retried = await self._call_with_typing(
+                            message,
+                            retry_prompt,
+                            think=False,
+                            system_prompt=self._reply_system_prompt(),
+                            images=runtime.media.images,
+                            num_predict=self._research_reply_num_predict(),
+                        )
                     if retried:
                         retried_cleaned = sanitize_generated_reply(
                             retried,
@@ -488,7 +512,10 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
                 cleaned[:60],
             )
             if turn_budget_exceeded():
-                log.info("[TURN_BUDGET] skipping meta_reaction_retry due to exceeded turn budget")
+                log.info(
+                    "[TURN_BUDGET] skipping meta_reaction_retry due to exceeded turn budget breakdown=%s",
+                    format_turn_budget_breakdown(),
+                )
                 record_turn_budget_skip("meta_reaction_retry")
             else:
                 retry_prompt = _build_contextual_reaction_retry_prompt(
@@ -498,13 +525,15 @@ class _ResearchGenerationMixin(_ResearchPartsBase):
                     intent_info=intent_info,
                 )
                 try:
-                    retried = await self._call_with_typing(
-                        message,
-                        retry_prompt,
-                        system_prompt=self._reply_system_prompt(),
-                        images=runtime.media.images,
-                        num_predict=self._research_reply_num_predict(),
-                    )
+                    with turn_budget_call_scope("meta_reaction_retry"):
+                        retried = await self._call_with_typing(
+                            message,
+                            retry_prompt,
+                            think=False,
+                            system_prompt=self._reply_system_prompt(),
+                            images=runtime.media.images,
+                            num_predict=self._research_reply_num_predict(),
+                        )
                     if retried:
                         retried_cleaned = sanitize_generated_reply(
                             retried,

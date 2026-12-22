@@ -32,8 +32,11 @@ from front.discord.utils import author_id, content, message_created_at_ts
 from front.discord.common.bot_identity import resolve_bot_identity
 import front.discord.turn_budget as _turn_budget_mod
 from front.discord.turn_budget import (
+    format_turn_budget_breakdown,
     get_turn_budget_snapshot,
+    record_turn_budget_call,
     record_turn_budget_skip,
+    turn_budget_call_scope,
     turn_budget_exceeded,
     turn_budget_skips_recorded,
 )
@@ -50,6 +53,16 @@ from front.discord.reply.reply_denial_guard import (
     DEFAULT_DENIAL_REPLY_GUARD_ENABLED,
     DENIAL_GUARD_TARGET_PATHS,
     apply_denial_reply_guard,
+)
+from front.discord.reply.reply_content_guards import (
+    build_content_guard_deliberation_note,
+    collect_recent_human_texts_from_cache,
+    contains_foreign_first_person,
+    contains_simplified_chinese,
+    find_foreign_first_person,
+    find_simplified_chinese_char,
+    is_verbatim_echo,
+    resolve_allowed_first_persons,
 )
 from front.discord.reply import semantic_guard as _semantic_guard_mod
 from front.discord.reply.semantic_guard import (
@@ -706,18 +719,95 @@ async def run_semantic_send_gate(
                 )
                 return None
 
+        echo_human_texts: list[str] = list(resolved_human_texts)
+        if recent_human_texts is None:
+            if not echo_human_texts and ctx_lines_list:
+                try:
+                    echo_human_texts = await _find_recent_human_message_texts(
+                        None,
+                        context_lines=ctx_lines_list,
+                        bot_name=resolved_bot_name,
+                        limit=_RECENT_HUMAN_TEXTS_DEFAULT_LIMIT,
+                    )
+                except Exception:
+                    echo_human_texts = []
+            if not echo_human_texts and isinstance(resolved_incident_channel_id, int):
+                echo_human_texts = collect_recent_human_texts_from_cache(
+                    owner,
+                    channel_id=resolved_incident_channel_id,
+                    limit=_RECENT_HUMAN_TEXTS_DEFAULT_LIMIT,
+                )
+            if path not in ("prospective", "followup_delivery"):
+                target_u = str(user_text or "").strip()
+                if target_u and target_u not in echo_human_texts:
+                    echo_human_texts.append(target_u)
+
+        def _check_foreign_first_person(candidate_text: str) -> str | None:
+            if not _gate_cfg_bool("REPLY_FOREIGN_FIRST_PERSON_GUARD_ENABLED", True):
+                return None
+            try:
+                allowed_fps = resolve_allowed_first_persons(
+                    include_auto_replaced_watashi=bool(cfg("CHARACTER_DEVIATION_AUTO_WATASHI_REPLACE", False)),
+                )
+                if contains_foreign_first_person(candidate_text, allowed_first_persons=allowed_fps):
+                    matched = find_foreign_first_person(candidate_text, allowed_first_persons=allowed_fps)
+                    log.warning(
+                        "[SEND_GATE] content guard rejected: check=foreign_first_person path=%s detail=%r",
+                        path,
+                        matched,
+                    )
+                    return f"foreign_first_person: {matched}"
+            except Exception as fp_err:
+                log.warning("[SEND_GATE] foreign first-person check failed (fail-open, path=%s): %r", path, fp_err)
+            return None
+
+        def _check_verbatim_echo(candidate_text: str) -> str | None:
+            if not echo_human_texts or not _gate_cfg_bool("REPLY_VERBATIM_ECHO_GUARD_ENABLED", True):
+                return None
+            try:
+                if is_verbatim_echo(candidate_text, recent_human_texts=echo_human_texts):
+                    log.warning(
+                        "[SEND_GATE] content guard rejected: check=verbatim_echo path=%s detail=%r",
+                        path,
+                        str(candidate_text or "").strip()[:40],
+                    )
+                    return f"verbatim_echo: {str(candidate_text or '').strip()[:40]}"
+            except Exception as echo_err:
+                log.warning("[SEND_GATE] verbatim echo check failed (fail-open, path=%s): %r", path, echo_err)
+            return None
+
+        def _check_simplified_chinese(candidate_text: str) -> str | None:
+            if not _gate_cfg_bool("REPLY_SIMPLIFIED_CHINESE_GUARD_ENABLED", True):
+                return None
+            try:
+                if contains_simplified_chinese(candidate_text):
+                    matched_ch = find_simplified_chinese_char(candidate_text)
+                    log.warning(
+                        "[SEND_GATE] content guard rejected: check=simplified_chinese path=%s detail=%r",
+                        path,
+                        matched_ch,
+                    )
+                    return f"simplified_chinese: {matched_ch}"
+            except Exception as sc_err:
+                log.warning("[SEND_GATE] simplified chinese check failed (fail-open, path=%s): %r", path, sc_err)
+            return None
+
         async def _inspect_llm_call(prompt_text: str) -> Any:
             model, model_reason = resolve_inspection_model()
             log.info("[INSPECTION_MODEL] model=%s reason=%s", model, model_reason)
-            return await call_ollama_json(
-                prompt_text,
-                system_prompt="あなたは会話の整合性を検証する意味検査AIです。",
-                schema=SEMANTIC_INSPECTION_SCHEMA,
-                model=model,
-                temperature=0.0,
-                think=False,
-                timeout_sec=max(_gate_cfg_float("SEMANTIC_GUARD_TIMEOUT_SEC", 15.0), 1.0),
-            )
+            t0_insp = time.monotonic()
+            try:
+                return await call_ollama_json(
+                    prompt_text,
+                    system_prompt="あなたは会話の整合性を検証する意味検査AIです。",
+                    schema=SEMANTIC_INSPECTION_SCHEMA,
+                    model=model,
+                    temperature=0.0,
+                    think=False,
+                    timeout_sec=max(_gate_cfg_float("SEMANTIC_GUARD_TIMEOUT_SEC", 15.0), 1.0),
+                )
+            finally:
+                record_turn_budget_call("semantic_guard", time.monotonic() - t0_insp)
 
         async def _evaluate_candidate(
             candidate_text: str,
@@ -745,6 +835,15 @@ async def run_semantic_send_gate(
                     overlong_reason,
                     {},
                 )
+            foreign_fp_reason = _check_foreign_first_person(candidate_text)
+            if foreign_fp_reason:
+                return True, False, False, ["foreign_first_person"], foreign_fp_reason, {}
+            verbatim_echo_reason = _check_verbatim_echo(candidate_text)
+            if verbatim_echo_reason:
+                return True, False, False, ["verbatim_echo"], verbatim_echo_reason, {}
+            simplified_cn_reason = _check_simplified_chinese(candidate_text)
+            if simplified_cn_reason:
+                return True, False, False, ["simplified_chinese"], simplified_cn_reason, {}
             risk = eff_assess(
                 reply_text=candidate_text,
                 intent_info=intent_info,
@@ -864,6 +963,13 @@ async def run_semantic_send_gate(
                     DEFAULT_DENIAL_REPLY_GUARD_ENABLED,
                 )
             ):
+                async def _invoke_denial_regen(
+                    fn: Callable[..., Awaitable[str]],
+                    note: str,
+                ) -> str:
+                    with turn_budget_call_scope("denial_guard_regen"):
+                        return await _invoke_regenerate_fn(fn, note)
+
                 denial_reply, denial_outcome = await apply_denial_reply_guard(
                     reply=reply,
                     user_text=user_text,
@@ -871,7 +977,7 @@ async def run_semantic_send_gate(
                     context_lines=ctx_lines_list,
                     budget_exceeded=_is_turn_budget_exceeded(),
                     record_budget_skip_fn=_record_budget_skip,
-                    invoke_regenerate_fn=_invoke_regenerate_fn,
+                    invoke_regenerate_fn=_invoke_denial_regen,
                     regenerate_fn=regenerate_fn,
                     is_unacceptable_retry_fn=_check_character_deviation,
                 )
@@ -953,7 +1059,8 @@ async def run_semantic_send_gate(
                             return alt_v, alt_f, len(last_risk_keys)
 
                         async def _gen_for_compare(alt_note: str) -> str:
-                            return await _invoke_regenerate_fn(regenerate_fn, alt_note)
+                            with turn_budget_call_scope("candidate_compare"):
+                                return await _invoke_regenerate_fn(regenerate_fn, alt_note)
 
                         async def _rec_for_compare(
                             chosen_idx: int,
@@ -996,6 +1103,11 @@ async def run_semantic_send_gate(
                     path,
                     ",".join(last_flags) or "none",
                 )
+                log.info(
+                    "[TURN_BUDGET] skipping send_gate_regen due to exceeded turn budget (path=%s) breakdown=%s",
+                    path,
+                    format_turn_budget_breakdown(),
+                )
                 _record_budget_skip("send_gate_regen")
             else:
                 log.warning(
@@ -1009,13 +1121,20 @@ async def run_semantic_send_gate(
                     delib_correction = _build_human_overlap_deliberation_note(reason)
                 elif "overlong_essay" in last_flags:
                     delib_correction = _build_overlong_essay_deliberation_note(reason)
+                elif "foreign_first_person" in last_flags:
+                    delib_correction = build_content_guard_deliberation_note("foreign_first_person", reason)
+                elif "verbatim_echo" in last_flags:
+                    delib_correction = build_content_guard_deliberation_note("verbatim_echo", reason)
+                elif "simplified_chinese" in last_flags:
+                    delib_correction = build_content_guard_deliberation_note("simplified_chinese", reason)
                 else:
                     delib_correction = _build_semantic_deliberation_note(
                         violation_reason=reason,
                         insp=insp,
                         recent_events_data=resolved_recent_events,
                     )
-                retry_reply = await _invoke_regenerate_fn(regenerate_fn, delib_correction)
+                with turn_budget_call_scope("send_gate_regen"):
+                    retry_reply = await _invoke_regenerate_fn(regenerate_fn, delib_correction)
                 if str(retry_reply or "").strip():
                     (
                         retry_violated,

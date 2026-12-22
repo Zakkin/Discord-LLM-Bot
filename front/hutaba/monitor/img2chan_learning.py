@@ -5,14 +5,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from dataclasses import dataclass
 import inspect
 import json
+import math
 import re
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 
-import discord
+try:
+    from ollama_bot.common.discord_helpers import channel_id
+except ImportError:  # pragma: no cover - discord.py 未導入環境での import スモーク用フォールバック
+    def channel_id(message: Any) -> int | None:
+        return getattr(getattr(message, "channel", None), "id", None)
 
-from ollama_bot.common.discord_helpers import channel_id
 from ollama_bot.common.ollama_helpers import truncate_text
 from front.hutaba.monitor.img2chan_context import _get_img2chan_helper, call_ollama_json, cfg, cfg_bool, cfg_float, cfg_int, log
 from lib.config_utils import cfg_persona_namespace
@@ -39,7 +45,6 @@ IMG2CHAN_SOUDANE_ANALYSIS_SCHEMA: dict[str, Any] = {
         "pattern_summary",
         "future_hint",
         "avoid_hint",
-        "confidence",
     ],
     "additionalProperties": False,
 }
@@ -71,6 +76,76 @@ class _SoudaneAnalysisOutcome(str):
 _SOUDANE_OUTCOME_STORED: str = _SoudaneAnalysisOutcome("stored")
 _SOUDANE_OUTCOME_REJECTED: str = _SoudaneAnalysisOutcome("rejected")
 _SOUDANE_OUTCOME_FAILED: str = _SoudaneAnalysisOutcome("failed")
+_SOUDANE_OUTCOME_SKIPPED: str = _SoudaneAnalysisOutcome("skipped")
+_SOUDANE_CIRCUIT_BREAKER_DEFAULT_FAILURES = 3
+_SOUDANE_CIRCUIT_BREAKER_DEFAULT_PAUSE_SEC = 600.0
+_SOUDANE_NON_CONNECTION_ERROR_NAMES: frozenset[str] = frozenset({
+    "OllamaJSONInvalidError", "OllamaJSONTruncatedError", "JSONDecodeError",
+    "ValidationError", "ValueError", "TypeError", "KeyError", "NotImplementedError",
+})
+_SOUDANE_TIMEOUT_OR_CONN_ERROR_NAMES: frozenset[str] = frozenset({
+    "TimeoutError", "ServerTimeoutError", "SocketTimeoutError",
+    "ReadTimeout", "ConnectTimeout", "ReadTimeoutError", "ConnectTimeoutError",
+    "PoolTimeout", "WriteTimeout", "ConnectionError", "ConnectionRefusedError",
+    "ConnectionResetError", "ConnectionAbortedError", "BrokenPipeError",
+    "ClientConnectionError", "ClientConnectorError", "ClientConnectorDNSError",
+    "ClientConnectorSSLError", "ClientConnectorCertificateError",
+    "ClientProxyConnectionError", "ClientOSError", "ServerDisconnectedError",
+    "ServerConnectionError", "ConnectError", "RemoteProtocolError", "NetworkError",
+})
+_SOUDANE_TIMEOUT_OR_CONN_ERROR_RE = re.compile(
+    r"(?:"
+    r"\b(?:timeout|timed\s*out|timeouterror|servertimeouterror|sockettimeouterror|readtimeout|connecttimeout)\b"
+    r"|\b(?:connectionerror|connectionrefusederror|connectionreseterror|connectionabortederror|brokenpipeerror)\b"
+    r"|\b(?:clientconnectionerror|clientconnectorerror|clientconnectordnserror|clientconnectorsslerror|clientproxyconnectionerror|clientoserror|serverdisconnectederror|serverconnectionerror)\b"
+    r"|\b(?:connection\s+(?:refused|reset|aborted|closed|timed\s*out)|cannot\s+connect\s+to\s+host|server\s+disconnected)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass
+class _SoudaneCircuitBreakerState:
+    consecutive_failures: int = 0
+    open_until: float | None = None
+
+
+def _soudane_monotonic() -> float:
+    return time.monotonic()
+
+
+def _is_soudane_timeout_or_connection_error(
+    exc: BaseException | None = None,
+    *,
+    error_text: str | None = None,
+) -> bool:
+    """そうだね分析の失敗がタイムアウトまたは接続系エラーかを判定する。"""
+    if error_text is not None:
+        text = str(error_text or "").strip()
+        if text:
+            head = text.split(":", 1)[0].strip()
+            if head in _SOUDANE_NON_CONNECTION_ERROR_NAMES:
+                return False
+            if head in _SOUDANE_TIMEOUT_OR_CONN_ERROR_NAMES:
+                return True
+            if _SOUDANE_TIMEOUT_OR_CONN_ERROR_RE.search(text):
+                return True
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        cls_name = type(cur).__name__
+        if cls_name in _SOUDANE_NON_CONNECTION_ERROR_NAMES:
+            return False
+        if isinstance(cur, (asyncio.TimeoutError, TimeoutError, ConnectionError)):
+            return True
+        if any(base.__name__ in _SOUDANE_TIMEOUT_OR_CONN_ERROR_NAMES for base in type(cur).__mro__):
+            return True
+        cur = cur.__cause__
+    return False
+
+
 _QUOTED_SPAN_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”")
 
 
@@ -363,9 +438,8 @@ def _detect_post_feedback_signals(text: object) -> list[str]:
     return signals
 
 
-from typing import TYPE_CHECKING
-
 if TYPE_CHECKING:
+    import discord
     from ollama_bot.ollama_chat_.ollama_chat_types import OllamaChatProtocol
     _Img2chanLearningBase = OllamaChatProtocol
 else:
@@ -419,6 +493,82 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
 
     def _img2chan_soudane_analysis_min_confidence(self) -> float:
         return max(0.0, min(cfg_float("IMG2CHAN_SOUDANE_ANALYSIS_MIN_CONFIDENCE", 0.45), 1.0))
+
+    def _img2chan_soudane_circuit_breaker_failures(self) -> int:
+        return max(
+            cfg_int(
+                "IMG2CHAN_SOUDANE_CIRCUIT_BREAKER_FAILURES",
+                _SOUDANE_CIRCUIT_BREAKER_DEFAULT_FAILURES,
+            ),
+            1,
+        )
+
+    def _img2chan_soudane_circuit_breaker_pause_sec(self) -> float:
+        raw = cfg_float(
+            "IMG2CHAN_SOUDANE_CIRCUIT_BREAKER_PAUSE_SEC",
+            _SOUDANE_CIRCUIT_BREAKER_DEFAULT_PAUSE_SEC,
+        )
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = _SOUDANE_CIRCUIT_BREAKER_DEFAULT_PAUSE_SEC
+        if not math.isfinite(val):
+            val = _SOUDANE_CIRCUIT_BREAKER_DEFAULT_PAUSE_SEC
+        return max(val, 0.0)
+
+    def _get_soudane_circuit_breaker(self) -> _SoudaneCircuitBreakerState:
+        state = getattr(self, "_soudane_circuit_breaker", None)
+        if not isinstance(state, _SoudaneCircuitBreakerState):
+            state = _SoudaneCircuitBreakerState()
+            self._soudane_circuit_breaker = state
+        return state
+
+    def _get_soudane_attempted_post_nos(self, thread_state: dict[str, Any]) -> set[str]:
+        raw = thread_state.get("soudane_circuit_attempted_post_nos")
+        attempted: set[str] = raw if isinstance(raw, set) else set()
+        thread_state["soudane_circuit_attempted_post_nos"] = attempted
+        return attempted
+
+    def _mark_soudane_post_attempted(self, thread_state: dict[str, Any], post_no: str) -> None:
+        normalized = str(post_no or "").strip()
+        if not normalized or not isinstance(thread_state, dict):
+            return
+        self._get_soudane_attempted_post_nos(thread_state).add(normalized)
+
+    def _check_soudane_circuit_open(self) -> bool:
+        state = self._get_soudane_circuit_breaker()
+        if state.open_until is None:
+            return False
+        if _soudane_monotonic() < state.open_until:
+            return True
+        state.open_until = None
+        log.info(
+            "[hutaba] soudane circuit closed: previous_failures=%d",
+            state.consecutive_failures,
+        )
+        return False
+
+    def _record_soudane_circuit_success(self) -> None:
+        state = self._get_soudane_circuit_breaker()
+        state.consecutive_failures = 0
+
+    def _record_soudane_circuit_failure(self, *, url: str = "", post_no: str = "") -> bool:
+        state = self._get_soudane_circuit_breaker()
+        state.consecutive_failures += 1
+        threshold = self._img2chan_soudane_circuit_breaker_failures()
+        pause_sec = self._img2chan_soudane_circuit_breaker_pause_sec()
+        if state.open_until is None and state.consecutive_failures >= threshold and pause_sec > 0.0:
+            state.open_until = _soudane_monotonic() + pause_sec
+            log.info(
+                "[hutaba] soudane circuit open: failures=%d threshold=%d pause_sec=%.1f url=%s post_no=%s",
+                state.consecutive_failures,
+                threshold,
+                pause_sec,
+                url,
+                post_no,
+            )
+            return True
+        return False
 
     def _img2chan_llm_limit(self) -> int:
         return max(cfg_int("IMG2CHAN_LLM_MAX_CONCURRENT", 1), 1)
@@ -617,6 +767,7 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
             "- pattern_summary は、何が受けたかを一文で一般化する。",
             "- future_hint は、次にどう応用するかを一文で書く。",
             "- avoid_hint は、似た場面で避けたい外し方があれば短く書く。なければ空文字。",
+            "- confidence は、抽出の確信度を 0.0〜1.0 の数値で自己評価する。",
             "- 固有名詞やその場限りの文脈に寄りすぎない。",
         ])
 
@@ -941,6 +1092,11 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
         own_post: bool,
         soudane: int,
     ) -> str:
+        post_no = str(reply.get("post_no") or "").strip()
+        if self._check_soudane_circuit_open():
+            self._mark_soudane_post_attempted(thread_state, post_no)
+            return _SOUDANE_OUTCOME_SKIPPED
+
         model = str(
             cfg(
                 "IMG2CHAN_SOUDANE_ANALYSIS_MODEL",
@@ -974,6 +1130,7 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
             "危険・露悪・攻撃的な方向へ学習させてはいけません。"
         )
 
+        is_timeout_or_conn_error = False
         try:
             if _SUBAGENTS_AVAILABLE:
                 _sub_result = await run_subagent(
@@ -988,7 +1145,11 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                     )
                 )
                 if not _sub_result.ok:
-                    raise RuntimeError(_sub_result.error or "subagent soudane_analysis failed")
+                    sub_error = str(_sub_result.error or "subagent soudane_analysis failed")
+                    is_timeout_or_conn_error = _is_soudane_timeout_or_connection_error(
+                        error_text=sub_error
+                    )
+                    raise RuntimeError(sub_error)
                 result = _sub_result.data
             else:
                 result = await self._call_img2chan_ollama_json(
@@ -1004,18 +1165,55 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                     num_predict=256,
                 )
         except Exception as e:
+            if not is_timeout_or_conn_error:
+                is_timeout_or_conn_error = _is_soudane_timeout_or_connection_error(exc=e)
+            if is_timeout_or_conn_error:
+                self._mark_soudane_post_attempted(thread_state, post_no)
+                self._record_soudane_circuit_failure(url=url, post_no=post_no)
             log.warning(
                 "[hutaba] そうだね分析失敗: url=%s post_no=%s err=%r",
                 url,
-                str(reply.get("post_no") or "").strip(),
+                post_no,
                 e,
             )
             return _SOUDANE_OUTCOME_FAILED
 
+        if isinstance(result, dict):
+            self._record_soudane_circuit_success()
+
         if not isinstance(result, dict) or not bool(result.get("should_store")):
             return _SOUDANE_OUTCOME_REJECTED
 
-        confidence = max(0.0, min(float(result.get("confidence", 0.0) or 0.0), 1.0))
+        parsed_confidence: float | None = None
+        if "confidence" in result:
+            raw_confidence = result.get("confidence")
+            if raw_confidence is not None and not isinstance(raw_confidence, bool):
+                try:
+                    candidate_confidence = float(raw_confidence)
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    if math.isfinite(candidate_confidence):
+                        parsed_confidence = candidate_confidence
+
+        if parsed_confidence is None:
+            raw_default = cfg_float("IMG2CHAN_SOUDANE_ANALYSIS_MISSING_CONFIDENCE", 0.5)
+            try:
+                default_confidence = float(raw_default)
+            except (TypeError, ValueError):
+                default_confidence = 0.5
+            if not math.isfinite(default_confidence):
+                default_confidence = 0.5
+            confidence = max(0.0, min(default_confidence, 1.0))
+            log.info(
+                "[hutaba] そうだね分析 confidence 欠落のため既定値を適用: url=%s post_no=%s default=%.2f",
+                url,
+                str(reply.get("post_no") or "").strip(),
+                confidence,
+            )
+        else:
+            confidence = max(0.0, min(parsed_confidence, 1.0))
+
         if confidence < self._img2chan_soudane_analysis_min_confidence():
             return _SOUDANE_OUTCOME_REJECTED
 
@@ -1174,6 +1372,7 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
         raw_counts = thread_state.get("soudane_analysis_count_by_post_no")
         analysis_counts: dict[Any, Any] = raw_counts if isinstance(raw_counts, dict) else {}
         thread_state["soudane_analysis_count_by_post_no"] = analysis_counts
+        attempted_post_nos = self._get_soudane_attempted_post_nos(thread_state)
         raw_own_nos = thread_state.get("own_post_nos")
         own_post_nos: set[Any] = raw_own_nos if isinstance(raw_own_nos, set) else set()
         thread_state["own_post_nos"] = own_post_nos
@@ -1234,6 +1433,13 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
 
             if current_soudane < min_soudane:
                 continue
+            if post_no in attempted_post_nos:
+                log.debug(
+                    "[hutaba] そうだね分析スキップ（試行済み）: url=%s post_no=%s",
+                    url,
+                    post_no,
+                )
+                continue
             last_outcome = str(outcomes.get(post_no) or "").strip()
             if last_outcome == "stored":
                 log.debug(
@@ -1254,7 +1460,22 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                 "soudane": current_soudane,
             })
 
+        circuit_open = self._check_soudane_circuit_open()
         if not candidates:
+            return
+
+        if circuit_open:
+            for skipped_candidate in candidates:
+                skipped_reply = skipped_candidate.get("reply") or {}
+                self._mark_soudane_post_attempted(
+                    thread_state,
+                    str(skipped_reply.get("post_no") or "").strip(),
+                )
+            log.debug(
+                "[hutaba] そうだね分析スキップ（サーキットブレーカ開放中）: url=%s skipped=%d",
+                url,
+                len(candidates),
+            )
             return
 
         if self._should_defer_soudane_analysis_for_active_conversation():
@@ -1273,7 +1494,16 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
             )
         )
 
-        for candidate in candidates[:self._img2chan_soudane_learning_max_posts_per_poll()]:
+        selected_candidates = candidates[:self._img2chan_soudane_learning_max_posts_per_poll()]
+        for idx, candidate in enumerate(selected_candidates):
+            if self._check_soudane_circuit_open():
+                for skipped_candidate in candidates[idx:]:
+                    skipped_reply = skipped_candidate.get("reply") or {}
+                    self._mark_soudane_post_attempted(
+                        thread_state,
+                        str(skipped_reply.get("post_no") or "").strip(),
+                    )
+                break
             reply = dict(candidate.get("reply") or {})
             post_no = str(reply.get("post_no") or "").strip()
             if not post_no:
@@ -1290,7 +1520,7 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                     own_post=bool(candidate.get("own_post")),
                     soudane=soudane,
                 )
-                if isinstance(raw_outcome, str) and raw_outcome in ("stored", "rejected", "failed"):
+                if isinstance(raw_outcome, str) and raw_outcome in ("stored", "rejected", "failed", "skipped"):
                     outcome = str(raw_outcome)
                 elif raw_outcome is True:
                     outcome = "stored"
@@ -1298,6 +1528,9 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                     outcome = "rejected"
             except Exception as e:
                 outcome = "failed"
+                if _is_soudane_timeout_or_connection_error(exc=e):
+                    self._mark_soudane_post_attempted(thread_state, post_no)
+                    self._record_soudane_circuit_failure(url=url, post_no=post_no)
                 log.warning(
                     "[hutaba] そうだね分析実行失敗: url=%s post_no=%s err=%r",
                     url,
@@ -1305,7 +1538,16 @@ class _Img2chanLearningMixin(_Img2chanLearningBase):
                     e,
                 )
             finally:
-                analyzed[post_no] = soudane
-                outcomes[post_no] = outcome
-                analysis_counts[post_no] = max(int(analysis_counts.get(post_no, 0) or 0), 0) + 1
+                if outcome != "skipped":
+                    analyzed[post_no] = soudane
+                    outcomes[post_no] = outcome
+                    analysis_counts[post_no] = max(int(analysis_counts.get(post_no, 0) or 0), 0) + 1
+            if self._check_soudane_circuit_open():
+                for skipped_candidate in candidates[idx + 1:]:
+                    skipped_reply = skipped_candidate.get("reply") or {}
+                    self._mark_soudane_post_attempted(
+                        thread_state,
+                        str(skipped_reply.get("post_no") or "").strip(),
+                    )
+                break
 

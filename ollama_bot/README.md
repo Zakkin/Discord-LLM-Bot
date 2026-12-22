@@ -49,6 +49,9 @@ Discord の直接リプライ（`message.reply`）と通常レス（`channel.sen
 | `OLLAMA_VISION_NUM_PREDICT` | `256` | 画像説明・文字起こしの最大出力トークン数 |
 | `OLLAMA_VISION_TEMPERATURE` | `0.1` | 客観的描写のための生成温度（低温度） |
 | `VISION_PIPELINE_MODE` | `caption_then_main` | 画像処理パイプラインモード |
+| `VISION_MAX_REQUEST_BODY_BYTES` | `950000` | Vision 送信前の推定本文サイズ予算上限（バイト、コード側既定値。`llama-gateway` の 1MB 上限に対し余白を確保し 413 を防止） |
+| `VISION_DOWNSCALE_MAX_EDGE` | `1280` | Pillow 縮小再エンコード（`_downscale_image_b64`）の長辺上限ピクセル数（コード側既定値。長辺超過時のみ縮小） |
+| `VISION_DOWNSCALE_JPEG_QUALITY` | `80` | Pillow 縮小再エンコード時の JPEG 品質（コード側既定値。再エンコードで元より大きくなる場合は元 Base64 を維持） |
 
 ### サブチャンネル（草むら）応答・割り込み設定
 | 環境変数名 | デフォルト値 | 説明 |

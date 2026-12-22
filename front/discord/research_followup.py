@@ -941,6 +941,7 @@ async def _generate_delivery_message(
                 prompt,
                 system_prompt=sys_prompt,
                 model=model_name,
+                think=False,
             )
             or ""
         )

@@ -93,6 +93,16 @@ def resolve_persona_tone_markers(raw_val: Any) -> tuple[str, ...] | None:
     str の場合はカンマ分割、list/tuple/set の場合は文字列要素を抽出して
     前後空白を除去したタプルを返す。空・空白のみ・未対応型・None の場合は None を返す。
     """
+
+X_PROXY_HOSTS: frozenset[str]
+"""読み取り対象として x.com へ正規化する X 埋め込みプロキシのホスト集合（8ホスト）。"""
+
+def normalize_x_proxy_url(url: str) -> str:
+    """X 埋め込みプロキシ URL のホストを x.com へ正規化する純粋関数（読み取り用）。
+
+    対象ホストの http/https URL（ユーザー情報・ポート無し）のみ netloc を x.com に差し替え、
+    スキーム・パス・クエリ・フラグメントを保持して返す。対象外・非標準形式・解析失敗時は原 URL を返す。
+    """
 ```
 
 ---
@@ -108,4 +118,7 @@ pytest tests/test_error_report.py
 
 # text_utils 単体テスト
 pytest tests/test_text_utils.py
+
+# X プロキシ URL 正規化単体テスト
+pytest tests/test_x_proxy_url.py
 ```

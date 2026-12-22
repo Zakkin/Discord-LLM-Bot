@@ -160,7 +160,18 @@
       - `extractor_parts/filters.py`: テキスト正規化・ノイズ/下ネタ/ハルシネーション/重複/未知語/Bot単独主張フィルタ（19関数＋関連定数）および `_extract_character_names_from_config`・`_get_bot_actor_names` を集約。
       - `extractor_parts/actor_and_provenance.py`: 人間話者の行為者帰属裏付け検査（§78）および記憶出所（provenance）決定的分類（13関数＋関連定数）。
     - `extractor.py` には `extract_and_store_memory`・`maybe_extract_passive_channel_memory`・`get_ollama_helpers` 呼出元（`_join_context_lines` 等）を残留させ、移設済みの全関数および公開・内部定数を再エクスポートして全42関数・利用側モジュールの後方互換性を完全に維持すること。
-    - 循環 import を厳禁とし、依存方向は **`extractor_parts/filters.py` ← `extractor_parts/actor_and_provenance.py` ← `extractor.py`** の一方向のみとすること（`extractor_parts/*.py` から `memory_manager.extractor` を参照しないこと）。テストで `_extract_character_names_from_config` をモックする場合は集約先の `harness.agent.memory_manager.extractor_parts.filters._extract_character_names_from_config` をパッチ対象とすること。
+    - 循環 import を厳禁とし、依存方向は **`extractor_parts/filters.py` ← `extractor_parts/actor_and_provenance.py` ← `extractor.py`**（および独立補助 **`extractor_parts/idempotency.py` ← `extractor.py`**）の一方向のみとすること（`extractor_parts/*.py` から `memory_manager.extractor` を参照しないこと）。テストで `_extract_character_names_from_config` をモックする場合は集約先の `harness.agent.memory_manager.extractor_parts.filters._extract_character_names_from_config` をパッチ対象とすること。
+30. **記憶抽出の重複実行抑止・保存時完全一致重複排除・入れ子 `memories` 正規化（§211）**:
+    - **抽出の冪等化（段階1）:** `storage/base.py` の `memory_extraction_markers` テーブル（主キー `(persona, utterance_key)`）および `storage/core_store.py`（`has_memory_extraction_marker`, `mark_memory_extraction_done`）、`extractor_parts/idempotency.py` を用い、`extract_and_store_memory` の入口で発言キー（`source_message_id` 指定時は `msg:{guild}:{channel}:{id}`、未指定時は `(guild_id, channel_id, user_id, 正規化 user_text)` の SHA-256 `txt:{digest}`）を確認し、記録済みなら LLM を呼ばず INFO ログを出してスキップする。マーカーは抽出・保存が例外なく正常完了した時点（保存0件を含む）でのみ記録し、タイムアウトや保存失敗時は未記録のまま再試行を許容する（fail-open）。
+    - **保存時の完全一致チェック（段階2）:** `storage/core_store.py` の `has_exact_memory` により、同一ペルソナ・ギルド・ユーザー・`memory_type`・完全一致 `content` の既存記憶がある候補は保存（および埋め込み生成）をスキップする。また同一抽出ラン内の完全一致重複（`(memory_type[:64], content[:300])` および `content`）も1件に絞り、既存の近似重複判定（`_is_near_duplicate_memory`）の範囲は変更しない。
+    - **入れ子 `memories` の正規化（段階3）:** `extractor_parts/idempotency.py` の `_normalize_extraction_response` により、抽出応答のトップレベル `memories` が欠落または空の場合に限り `training_candidate.memories`（非空リスト）を候補として採用し、発動時は INFO ログ（`normalized nested training_candidate.memories count=%d`）を残す。トップレベルと入れ子の両方にある場合はトップレベルを優先し、入れ子側は無視する。
+31. **内省 beliefs の保存時集約と生成プロンプト向け既存概念整形（§213）**:
+    - `reflection.py` の `normalize_reflection_concept`（空白・括弧・敬称除去＋NFKC/小文字化）・`extract_reflection_belief_subject` / `is_same_reflection_subject`・`choose_aggregated_belief_text` を用い、`storage/learning.py` の `add_reflection` では同一スコープ内で概念・対象（主語）が一致する既存レコードがある場合に新規 INSERT せず既存行の `evidence_count` を加算更新（`old + max(1, incoming)`）し、`[reflection] aggregated belief into existing record: ...` を INFO 記録すること。文面は具体的で新しい方を採用し、迷う場合は既存を保持する。
+    - `build_reflection_prompt` は任意引数 `existing_beliefs`（`format_existing_beliefs_for_prompt`）を受け取り、既存 concept 一覧と再生成抑制の指示文を注入する（未指定時は従来と同一出力で後方互換を維持）。
+32. **記憶抽出スキーマのゲートキー（§240）**:
+    - 保存・更新の可否を決めるブールキー（`MEMORY_EXTRACTION_SCHEMA` の `should_store` / `training_candidate.should_keep`、`HABIT_PROFILE_SCHEMA` の `should_update`）および任意の学習候補セクション（`training_candidate`）はスキーマの `required` に入れない（プロパティ定義自体は残す）。
+    - 欠けた場合は安全側（保存しない／更新しない／候補なし = `False`）を既定とし、`[memory] schema gate defaulted: key=<キー名> default=False` の INFO ログを残す。
+    - 内容キー（`memories` とその要素、`training_candidate.reason`、`HABIT_PROFILE_SCHEMA` の各スコア・`confidence`・`reason`、`SUMMARY_SCHEMA` の `summary`）の `required` は外さない。
 
 ---
 

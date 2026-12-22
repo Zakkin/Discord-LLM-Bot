@@ -17,6 +17,7 @@ if TYPE_CHECKING:
         """分割された各イベント Mixin 間で参照し合うメソッド・属性の静的型宣言。"""
 
         _emotion_score_counters: Any
+        _emotion_score_carryover: Any
 
         def _ensure_background_tasks_started(self) -> None: ...
         async def _process_queued_message(

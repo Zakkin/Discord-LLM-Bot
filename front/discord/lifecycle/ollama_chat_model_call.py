@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from front.discord.turn_budget import current_turn_budget_call_label, record_turn_budget_call
 from ollama_bot.ollama_chat_.ollama_chat_helpers import *
 
 if TYPE_CHECKING:
@@ -65,23 +66,27 @@ class OllamaChatModelCallMixin(_OllamaChatModelCallBase):
                     images = None
 
             async with self.semaphore:
-                return await call_ollama(
-                    prompt,
-                    system_prompt=self._build_dynamic_system_prompt(system_prompt),
-                    think=think,
-                    model=model_name,
-                    images=images or None,
-                    temperature=float(cfg("OLLAMA_REPLY_TEMPERATURE", 0.4) or 0.4),
-                    top_p=cfg_float("OLLAMA_REPLY_TOP_P", 0.8),
-                    top_k=cfg_int("OLLAMA_REPLY_TOP_K", 20),
-                    min_p=cfg_float("OLLAMA_REPLY_MIN_P", 0.0),
-                    presence_penalty=cfg_float("OLLAMA_REPLY_PRESENCE_PENALTY", 0.2),
-                    repeat_penalty=cfg_float("OLLAMA_REPLY_REPEAT_PENALTY", 1.0),
-                    num_predict=num_predict,
-                    num_ctx=num_ctx,
-                    timeout_sec=timeout_sec,
-                    retries=retries,
-                )
+                _t0_call = time.monotonic()
+                try:
+                    return await call_ollama(
+                        prompt,
+                        system_prompt=self._build_dynamic_system_prompt(system_prompt),
+                        think=think,
+                        model=model_name,
+                        images=images or None,
+                        temperature=float(cfg("OLLAMA_REPLY_TEMPERATURE", 0.4) or 0.4),
+                        top_p=cfg_float("OLLAMA_REPLY_TOP_P", 0.8),
+                        top_k=cfg_int("OLLAMA_REPLY_TOP_K", 20),
+                        min_p=cfg_float("OLLAMA_REPLY_MIN_P", 0.0),
+                        presence_penalty=cfg_float("OLLAMA_REPLY_PRESENCE_PENALTY", 0.2),
+                        repeat_penalty=cfg_float("OLLAMA_REPLY_REPEAT_PENALTY", 1.0),
+                        num_predict=num_predict,
+                        num_ctx=num_ctx,
+                        timeout_sec=timeout_sec,
+                        retries=retries,
+                    )
+                finally:
+                    record_turn_budget_call(current_turn_budget_call_label(), time.monotonic() - _t0_call)
 
         async def _call_chat_model(
             self,
@@ -101,21 +106,25 @@ class OllamaChatModelCallMixin(_OllamaChatModelCallBase):
                 )
 
             async with self.semaphore:
-                return await call_ollama_chat_raw(
-                    messages,
-                    model=model_name,
-                    think=bool(think),
-                    tools=tools,
-                    temperature=float(cfg("OLLAMA_REPLY_TEMPERATURE", 0.4) or 0.4),
-                    top_p=cfg_float("OLLAMA_REPLY_TOP_P", 0.8),
-                    top_k=cfg_int("OLLAMA_REPLY_TOP_K", 20),
-                    min_p=cfg_float("OLLAMA_REPLY_MIN_P", 0.0),
-                    presence_penalty=cfg_float("OLLAMA_REPLY_PRESENCE_PENALTY", 0.2),
-                    repeat_penalty=cfg_float("OLLAMA_REPLY_REPEAT_PENALTY", 1.0),
-                    num_predict=num_predict,
-                    num_ctx=num_ctx,
-                    timeout_sec=timeout_sec,
-                )
+                _t0_chat = time.monotonic()
+                try:
+                    return await call_ollama_chat_raw(
+                        messages,
+                        model=model_name,
+                        think=bool(think),
+                        tools=tools,
+                        temperature=float(cfg("OLLAMA_REPLY_TEMPERATURE", 0.4) or 0.4),
+                        top_p=cfg_float("OLLAMA_REPLY_TOP_P", 0.8),
+                        top_k=cfg_int("OLLAMA_REPLY_TOP_K", 20),
+                        min_p=cfg_float("OLLAMA_REPLY_MIN_P", 0.0),
+                        presence_penalty=cfg_float("OLLAMA_REPLY_PRESENCE_PENALTY", 0.2),
+                        repeat_penalty=cfg_float("OLLAMA_REPLY_REPEAT_PENALTY", 1.0),
+                        num_predict=num_predict,
+                        num_ctx=num_ctx,
+                        timeout_sec=timeout_sec,
+                    )
+                finally:
+                    record_turn_budget_call(current_turn_budget_call_label(), time.monotonic() - _t0_chat)
 
         def _is_typing_indicator_enabled(self) -> bool:
             return bool(

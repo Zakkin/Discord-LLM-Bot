@@ -142,6 +142,7 @@ class _EventsProspectiveMixin(_EventsPartsBase):
                             prompt,
                             system_prompt=sys_prompt,
                             model=model_name,
+                            think=False,
                             temperature=float(cfg("OLLAMA_REPLY_TEMPERATURE", 0.4) or 0.4),
                         )
 

@@ -32,6 +32,7 @@ from ollama_bot.ollama_chat_.ollama_chat_helpers import (
     recent_context_items,
     sanitize_generated_reply,
 )
+from front.discord.turn_budget import current_turn_budget_call_label, record_turn_budget_call
 from ollama_bot.ollama_chat_.ollama_chat_types import ReplyModelTimeoutError
 from front.discord.reply.reply_core_common import (
     _OllamaChatReplyCoreBase,
@@ -294,16 +295,23 @@ class ReplyModelCallMixin(_OllamaChatReplyCoreBase):
                             typing_cm = None
                     try:
                         async with self.semaphore:
-                            raw_res = await call_ollama_chat_raw(
-                                messages=messages,
-                                tools=tools,
-                                model=str(kwargs.get("model") or cfg("OLLAMA_MODEL", "") or "").strip() or None,
-                                think=bool(think_val),
-                                timeout_sec=kwargs.get("timeout_sec"),
-                                temperature=kwargs.get("temperature"),
-                                num_predict=num_predict if num_predict is not None else kwargs.get("num_predict"),
-                                num_ctx=num_ctx_val,
-                            )
+                            _t0_tools_chat = time.monotonic()
+                            try:
+                                raw_res = await call_ollama_chat_raw(
+                                    messages=messages,
+                                    tools=tools,
+                                    model=str(kwargs.get("model") or cfg("OLLAMA_MODEL", "") or "").strip() or None,
+                                    think=bool(think_val),
+                                    timeout_sec=kwargs.get("timeout_sec"),
+                                    temperature=kwargs.get("temperature"),
+                                    num_predict=num_predict if num_predict is not None else kwargs.get("num_predict"),
+                                    num_ctx=num_ctx_val,
+                                )
+                            finally:
+                                record_turn_budget_call(
+                                    current_turn_budget_call_label(),
+                                    time.monotonic() - _t0_tools_chat,
+                                )
                     finally:
                         if typing_cm is not None:
                             with contextlib.suppress(Exception):

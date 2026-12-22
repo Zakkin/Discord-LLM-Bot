@@ -6,6 +6,7 @@ LLM向けの関係性プロンプトや対話ログをフォーマットする�
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import re
 from typing import Any
@@ -164,6 +165,103 @@ def _is_lover_emotion_conflict(
     return hatred >= 5.0 or trust <= -5.0 or affinity <= -5.0 or affection <= -5.0
 
 
+_RECONCILED_LOVER_CONFLICT_STATES: dict[str, tuple[float, float, float, float]] = {}
+_MAX_RECONCILED_CONFLICT_CACHE = 512
+
+
+def _reset_lover_conflict_reconcile_state() -> None:
+    """恋人/感情矛盾の調停済みキャッシュを初期化する（テスト・再初期化用）。"""
+    _RECONCILED_LOVER_CONFLICT_STATES.clear()
+
+
+@dataclass(frozen=True)
+class LoverConflictReconcileResult:
+    """恋人フラグと関係値の矛盾調停（reconcile）の実行結果。"""
+
+    is_conflict: bool
+    reconciled: bool
+    state_changed: bool
+    use_lover_affection_prompt: bool
+    affinity: float
+    trust: float
+    affection: float
+    hatred: float
+
+
+def reconcile_lover_emotion_conflict(
+    *,
+    target_label: str,
+    is_lover: bool,
+    affinity: float,
+    trust: float,
+    affection: float,
+    hatred: float,
+) -> LoverConflictReconcileResult:
+    """恋人フラグと関係値の矛盾を冪等に調停する。
+
+    制約違反（is_lover=True かつ強度の悪化）でなければ何もせず、過去の調停済み状態を解除する。
+    制約違反であり、未調停状態から調停状態へ新たに切り替わる場合にのみ WARNING ログを出す。
+    既に調停済みの対象への再呼び出しでは処理を打ち切り、WARNING ログは出さない（DEBUG のみ）。
+    """
+    clamped_affinity = _clamp_relationship_val(affinity)
+    clamped_trust = _clamp_relationship_val(trust)
+    clamped_affection = _clamp_relationship_val(affection)
+    clamped_hatred = _clamp_relationship_val(hatred)
+    clean_target = str(target_label or "").strip()
+    lover_flag = bool(is_lover)
+    state_key = clean_target or ("マーモン" if lover_flag else "")
+
+    conflict = _is_lover_emotion_conflict(
+        is_lover=lover_flag,
+        affinity=clamped_affinity,
+        trust=clamped_trust,
+        affection=clamped_affection,
+        hatred=clamped_hatred,
+    )
+    if not conflict:
+        if state_key:
+            _RECONCILED_LOVER_CONFLICT_STATES.pop(state_key, None)
+        return LoverConflictReconcileResult(
+            is_conflict=False, reconciled=False, state_changed=False,
+            use_lover_affection_prompt=lover_flag,
+            affinity=clamped_affinity, trust=clamped_trust,
+            affection=clamped_affection, hatred=clamped_hatred,
+        )
+
+    snapshot = (
+        round(clamped_affinity, 2), round(clamped_trust, 2),
+        round(clamped_affection, 2), round(clamped_hatred, 2),
+    )
+    if state_key in _RECONCILED_LOVER_CONFLICT_STATES:
+        _RECONCILED_LOVER_CONFLICT_STATES[state_key] = snapshot
+        log.debug(
+            "[relationship] lover/emotion conflict already reconciled (skipped): target=%s affinity=%.2f trust=%.2f affection=%.2f hatred=%.2f",
+            state_key, clamped_affinity, clamped_trust, clamped_affection, clamped_hatred,
+        )
+        return LoverConflictReconcileResult(
+            is_conflict=True, reconciled=True, state_changed=False,
+            use_lover_affection_prompt=False,
+            affinity=clamped_affinity, trust=clamped_trust,
+            affection=clamped_affection, hatred=clamped_hatred,
+        )
+
+    if len(_RECONCILED_LOVER_CONFLICT_STATES) >= _MAX_RECONCILED_CONFLICT_CACHE:
+        oldest_key = next(iter(_RECONCILED_LOVER_CONFLICT_STATES), None)
+        if oldest_key is not None:
+            _RECONCILED_LOVER_CONFLICT_STATES.pop(oldest_key, None)
+    _RECONCILED_LOVER_CONFLICT_STATES[state_key] = snapshot
+    log.warning(
+        "[relationship] lover/emotion conflict reconciled: target=%s affinity=%.2f trust=%.2f affection=%.2f hatred=%.2f",
+        state_key, clamped_affinity, clamped_trust, clamped_affection, clamped_hatred,
+    )
+    return LoverConflictReconcileResult(
+        is_conflict=True, reconciled=True, state_changed=True,
+        use_lover_affection_prompt=False,
+        affinity=clamped_affinity, trust=clamped_trust,
+        affection=clamped_affection, hatred=clamped_hatred,
+    )
+
+
 def build_relationship_prompt(
     rel: Any,
     *,
@@ -197,7 +295,8 @@ def build_relationship_prompt(
     ]
 
     is_lover = bool(getattr(rel, "is_lover", False))
-    lover_conflict = _is_lover_emotion_conflict(
+    reconcile_result = reconcile_lover_emotion_conflict(
+        target_label=clean_target_name,
         is_lover=is_lover,
         affinity=affinity,
         trust=trust,
@@ -206,15 +305,7 @@ def build_relationship_prompt(
     )
     if is_lover:
         target_label = clean_target_name or "マーモン"
-        if lover_conflict:
-            log.warning(
-                "[relationship] lover/emotion conflict reconciled: target=%s affinity=%.2f trust=%.2f affection=%.2f hatred=%.2f",
-                target_label,
-                affinity,
-                trust,
-                affection,
-                hatred,
-            )
+        if reconcile_result.reconciled:
             lines.append(
                 f"- この相手（{target_label}）とは恋人関係にありますが、現在の関係値は大きく悪化しています。"
                 "『深い愛情と信頼』を前提にした甘えや親密さの断定はせず、数値が示す警戒・反発を優先して、距離を取って接してください。"

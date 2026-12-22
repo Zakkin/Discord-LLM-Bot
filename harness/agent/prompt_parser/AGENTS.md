@@ -432,6 +432,14 @@
 99. **parser/validation.py の validation_parts への段階分割（§202）**:
     - `parser/validation.py` の全41関数および関連定数は、責務別に分割した `parser/validation_parts/` パッケージ（`parrot.py` 14関数・`abnormal.py` 14関数・`character_and_unknown.py` 9関数・`persona_tone.py` 4関数）へ純粋移設し、`parser/validation.py` 側は全関数・公開/内部定数および既存の `.cleaner` / `.patterns` 経由参照を再エクスポートする薄いファサードとして維持すること（利用側の import パスを無変更に保つ）。
     - `validation_parts/*` から `parser/validation.py` への逆参照（循環 import）を禁止し、パーツ間依存は `character_and_unknown.py` → `parrot.py`（`_is_short_noun_reaction_clause` のみ）の一方向に固定すること。ロガーは `validation_parts/__init__.py` の共有 `VALIDATION_LOG` を通じて従来のロガー名（`harness.agent.prompt_parser.parser.validation`）を維持すること。
+100. **プロンプト注入の一本化（§230）**: ルールブロックの注入は注入レジストリ（`prompt_manager/injection_registry.py`）を通し、同一ブロックを system と user に重ねて入れない。新しい注入経路を作る場合はレジストリ経由にすること。
+101. **リトライは条件を変える（§231）**: リトライ指示は禁止事項を積み増さず、棄却候補文・一致フレーズの実物を渡し、切り口・対象・temperature の条件を変える（`prompt_manager/retry_prompts.py` の `RetryContext` / `build_retry_instruction` / `build_retry_prompt` / `retry_temperature`）。対象レスの全文をプロンプト末尾に置かない。
+102. **教訓は確定仕様を上書きしない（§232）**: 語尾・一人称・口調などガード側に確定仕様がある領域について、教訓が矛盾する指示を含む場合は注入時に除外する（`prompt_manager/lessons.py` の `PROTECTED_LESSON_TOPICS` / `detect_lesson_protected_topics` / `lesson_conflicts_with_tone_guard` / `build_lessons_block`）。教訓の生成側でこの領域の指示を作らないことも望ましいが、防御は注入側で行う。
+103. **使用禁止フレーズは実物を渡す（§233）**: 生成プロンプトで「既出の言い回しを使うな」と命じる経路は、`prompt_manager/banned_phrases.py`（`extract_banned_phrases` / `format_banned_phrases_block`）の抽出結果を併せて渡す。抽象的な禁止だけで済ませない。
+104. **ノイズメモは渡す前に落とす（§234）**: 事前調査メモを生成プロンプトへ入れる経路は、関連性フィルタ（`prompt_manager/context_helpers.py` の `is_research_memo_relevant` / `filter_research_memo`）を通し、無関係なメモは節ごと省略する。生成側に「無視して」と委ねない。
+105. **ふたば文面の原則（§235）**: `board_prompts` のルールは肯定形を基本とし、出力例のセリフは置かない。`thought` は要約ではなく「主張の言い換え＋切り口の型の選択」とする。定型句は組み替えて使う前提で記述し、ガードの実挙動と矛盾する書き方をしない。
+106. **Discord 文面の原則（§236）**: `system_prompts` のルールは肯定形を基本とし、出力例のセリフは置かない。事前分析の要約は本文の素材ではなく参考情報として扱い、本文は会話履歴から直接書かせる。
+107. **関係値の reconcile は冪等にする（§241）**: reconcile は値が実際に変わる場合にだけ実行し、ログを出す。同じ値への再実行でログを繰り返さない。関係値の増減は限界に近づくほど鈍る形を保つ（`prompt_manager/relationship_prompts.py` の `reconcile_lover_emotion_conflict` / `LoverConflictReconcileResult`、回帰テスト: `tests/test_relationship_reconcile.py`）。
 
 
 ---

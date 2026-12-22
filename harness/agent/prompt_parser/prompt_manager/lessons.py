@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -36,6 +37,86 @@ LESSONS_BLOCK_HEADER = "【最近の振り返りからの教訓】"
 PREFIX_AVOID = "・避ける: "
 PREFIX_PREFER = "・心がける: "
 
+# ガード・config 側が確定仕様を持つ保護対象トピック（§232）
+DEFAULT_TONE_MARKER_KEYWORDS: tuple[str, ...] = (
+    "なんですよ",
+    "んですよ",
+    "ですよ",
+    "ますよ",
+    "ですね",
+    "ますね",
+    "んです",
+    "ちゃい",
+    "ちゃう",
+    "ぴゃっ",
+    "…！",
+)
+
+PROTECTED_LESSON_TOPICS: dict[str, tuple[str, ...]] = {
+    "sentence_ending": (
+        "語尾",
+        "文末",
+        "文末表現",
+        "語尾表現",
+        *DEFAULT_TONE_MARKER_KEYWORDS,
+    ),
+    "first_person": (
+        "一人称",
+        "自称",
+    ),
+    "tone": (
+        "口調",
+        "話し方",
+        "しゃべり方",
+        "喋り方",
+        "語り口",
+        "キャラ口調",
+        "ペルソナ口調",
+        "敬語",
+        "丁寧語",
+        "タメ口",
+        "ため口",
+        "常体",
+        "である調",
+    ),
+}
+
+# ペルソナの話し方仕様ではなく態度・内容の過誤を指す複合語（誤除外防止）
+NON_PERSONA_TONE_COMPOUNDS: tuple[str, ...] = (
+    "断定口調",
+    "決めつけ口調",
+    "説教口調",
+    "講釈口調",
+    "命令口調",
+    "攻撃的な口調",
+    "強い口調",
+    "高圧的な口調",
+    "上から目線の口調",
+)
+
+_CONFLICT_DIRECTIVE_RE = re.compile(
+    r"(?:"
+    r"避け(?:る|て|よう|た方|ること|るべき)?"
+    r"|使わな(?:い|く)|使うな|用いな(?:い|く)|使用しな(?:い|く)"
+    r"|控え(?:る|て|め)|抑え(?:る|て)|減ら(?:す|し|せ)"
+    r"|やめ(?:る|て)|禁止|厳禁|不要"
+    r"|出さな(?:い|く)|入れな(?:い|く)|付けな(?:い|く)|つけな(?:い|く)"
+    r"|外(?:す|し|せ)|崩(?:す|し|せ)|変え(?:る|て)|切り替え(?:る|て)"
+    r"|書かな(?:い|く)|言わな(?:い|く)|名乗らな(?:い|く)"
+    r"|連発しな(?:い|く)|多用しな(?:い|く)|強調しな(?:い|く)"
+    r"|なく(?:す|し|せ)|せず|しない(?:こと|ように|で)?"
+    r")"
+)
+
+_STYLE_OVERRIDE_RE = re.compile(
+    r"(?:"
+    r"(?:常体|タメ口|ため口|である調)(?:で|に|へ)"
+    r"|(?:敬語|丁寧語)(?:を|は)?(?:やめ|使わず|外し|避け)"
+    r"|(?:一人称|自称)を[^\n。]{1,20}(?:に(?:する|して|統一|変更)|変え)"
+    r"|(?:語尾|文末|口調)を(?:抑え|変え|外し|やめ|控え|なく)"
+    r")"
+)
+
 
 def is_lessons_inject_enabled() -> bool:
     """教訓ブロック注入の全体有効フラグ（LESSONS_INJECT_ENABLED）を返す。"""
@@ -51,6 +132,78 @@ def is_lessons_injection_record_enabled() -> bool:
         return bool(cfg_bool("LESSONS_INJECTION_RECORD_ENABLED", DEFAULT_LESSONS_INJECTION_RECORD_ENABLED))
     except Exception:
         return DEFAULT_LESSONS_INJECTION_RECORD_ENABLED
+
+
+def _configured_tone_markers() -> tuple[str, ...]:
+    """config の PERSONA_TONE_MARKERS から 2 文字以上の語尾マーカーを fail-open で取得する。"""
+    try:
+        raw = cfg("PERSONA_TONE_MARKERS", ())
+        if isinstance(raw, str):
+            items = [part.strip() for part in raw.split(",")]
+        elif isinstance(raw, Sequence):
+            items = [str(part or "").strip() for part in raw]
+        else:
+            return ()
+        return tuple(item for item in items if len(item) >= 2)
+    except Exception:
+        return ()
+
+
+def is_tone_guard_active(*, scope: str | None = None) -> bool:
+    """対象経路でペルソナ口調ガードが有効かどうかを返す（§232, fail-open）。"""
+    try:
+        target_scope = str(scope or "").strip().lower()
+        if target_scope == "hutaba_post":
+            return bool(
+                cfg_bool(
+                    "IMG2CHAN_PERSONA_TONE_CHECK_ENABLED",
+                    cfg_bool("HUTABA_PERSONA_TONE_CHECK_ENABLED", True),
+                )
+            )
+        if target_scope == "discord_reply":
+            return bool(cfg_bool("DISCORD_PERSONA_TONE_CHECK_ENABLED", True))
+        return bool(
+            cfg_bool("DISCORD_PERSONA_TONE_CHECK_ENABLED", True)
+            or cfg_bool("IMG2CHAN_PERSONA_TONE_CHECK_ENABLED", True)
+            or str(cfg("OLLAMA_REPLY_STYLE_GUARD", "") or "").strip()
+        )
+    except Exception:
+        return True
+
+
+def detect_lesson_protected_topics(text: str) -> tuple[str, ...]:
+    """教訓テキストが保護対象トピック（語尾・一人称・口調）に触れているか判定し、該当トピック名を返す。"""
+    cleaned = _normalize_lesson_text(text)
+    if not cleaned:
+        return ()
+    masked = cleaned
+    for compound in NON_PERSONA_TONE_COMPOUNDS:
+        if compound in masked:
+            masked = masked.replace(compound, "")
+    matched: list[str] = []
+    extra_markers = _configured_tone_markers()
+    for topic, keywords in PROTECTED_LESSON_TOPICS.items():
+        candidates = (*keywords, *extra_markers) if topic == "sentence_ending" else keywords
+        if any(kw and kw in masked for kw in candidates):
+            matched.append(topic)
+    return tuple(matched)
+
+
+def lesson_conflicts_with_tone_guard(text: str, *, polarity: str = "avoid") -> bool:
+    """教訓が確定仕様（口調・語尾・一人称ガード）と競合するかを決定的に判定する（§232）。
+
+    保護対象トピックへの言及があり、かつ以下のいずれかを満たす場合のみ競合とみなす:
+    1. 教訓本文に禁止・回避・抑制・変更の指示語、またはスタイル上書き表現が含まれる
+    2. polarity が 'avoid'（プロンプト上で「・避ける: ...」として注入される）
+    """
+    cleaned = _normalize_lesson_text(text)
+    if not cleaned:
+        return False
+    if not detect_lesson_protected_topics(cleaned):
+        return False
+    if _CONFLICT_DIRECTIVE_RE.search(cleaned) or _STYLE_OVERRIDE_RE.search(cleaned):
+        return True
+    return str(polarity or "").strip().lower() == "avoid"
 
 
 def _resolve_max_items(max_items: int | None) -> int:
@@ -246,6 +399,8 @@ def build_lessons_block(
     *,
     max_chars: int | None = None,
     header: str = LESSONS_BLOCK_HEADER,
+    tone_guard_enabled: bool | None = None,
+    scope: str | None = None,
 ) -> str:
     """教訓リストからプロンプト注入用ブロックを決定的に組み立てる純関数（fail-open）。"""
     try:
@@ -254,9 +409,16 @@ def build_lessons_block(
         resolved_max_chars = _resolve_max_chars(max_chars)
         if resolved_max_chars <= 0:
             return ""
+        guard_active = (
+            is_tone_guard_active(scope=scope)
+            if tone_guard_enabled is None
+            else bool(tone_guard_enabled)
+        )
 
         avoid_items: list[tuple[int, float, int, str]] = []
         prefer_items: list[tuple[int, float, int, str]] = []
+        excluded_count = 0
+        excluded_topics: set[str] = set()
         for idx, item in enumerate(lessons):
             if not isinstance(item, Mapping):
                 continue
@@ -266,12 +428,23 @@ def build_lessons_block(
             text = _normalize_lesson_text(item.get("text"))
             if not text:
                 continue
+            if guard_active and lesson_conflicts_with_tone_guard(text, polarity=polarity):
+                excluded_count += 1
+                excluded_topics.update(detect_lesson_protected_topics(text))
+                continue
             dt = parse_iso_datetime(item.get("created_at"))
             sort_key = (0, -dt.timestamp(), idx) if dt is not None else (1, 0.0, idx)
             if polarity == "avoid":
                 avoid_items.append((*sort_key, f"{PREFIX_AVOID}{text}"))
             else:
                 prefer_items.append((*sort_key, f"{PREFIX_PREFER}{text}"))
+
+        if excluded_count > 0:
+            log.debug(
+                "[lessons] Filtered %d lesson(s) conflicting with tone guard (topics=%s)",
+                excluded_count,
+                ",".join(sorted(excluded_topics)),
+            )
 
         avoid_items.sort(key=lambda x: (x[0], x[1], x[2]))
         prefer_items.sort(key=lambda x: (x[0], x[1], x[2]))

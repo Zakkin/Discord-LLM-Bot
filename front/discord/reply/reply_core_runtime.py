@@ -28,9 +28,12 @@ from ollama_bot.common.ollama_helpers import (
     looks_like_abnormal_assistant_reply,
     truncate_lines,
 )
+from front.discord.force_next_reply import (
+    consume_force_next_reply_on_sent,
+    reset_other_channel_message_count_only,
+)
 from ollama_bot.ollama_chat_.ollama_chat_helpers import (
     _build_reply_context_user_text,
-    _reset_other_channel_message_count,
     author_id,
     channel_id,
     content,
@@ -69,6 +72,12 @@ from front.discord.reply.reply_core_common import (
 from front.discord.common.message_media import (
     caption_message_first_image,
     get_cached_image_caption,
+)
+from front.discord.turn_budget import (
+    format_turn_budget_breakdown,
+    record_turn_budget_call,
+    record_turn_budget_skip,
+    turn_budget_exceeded,
 )
 
 
@@ -142,6 +151,15 @@ async def enrich_context_turns_with_image_captions(
         if not enabled:
             return
 
+        if turn_budget_exceeded():
+            record_turn_budget_skip("context_image_caption")
+            log.info(
+                "[TURN_BUDGET] skipping on-demand context image caption due to exceeded turn budget (turn_id=%s) breakdown=%s",
+                turn_id,
+                format_turn_budget_breakdown(),
+            )
+            return
+
         target_channel = getattr(trigger_message, "channel", None) or channel
         if target_channel is None or not hasattr(target_channel, "fetch_message"):
             return
@@ -150,7 +168,26 @@ async def enrich_context_turns_with_image_captions(
         if msg is None:
             return
 
-        new_caption = await caption_message_first_image(msg)
+        caption_timeout = cfg_float("DISCORD_CONTEXT_IMAGE_CAPTION_TIMEOUT_SEC", 35.0)
+        t0_caption = time.monotonic()
+        try:
+            if caption_timeout > 0:
+                try:
+                    new_caption = await asyncio.wait_for(
+                        caption_message_first_image(msg),
+                        timeout=caption_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    log.info(
+                        "enrich_context_turns_with_image_captions timed out after %.1fs (turn_id=%s); skipping context caption",
+                        caption_timeout,
+                        turn_id,
+                    )
+                    return
+            else:
+                new_caption = await caption_message_first_image(msg)
+        finally:
+            record_turn_budget_call("context_image_caption", time.monotonic() - t0_caption)
         if new_caption:
             _append_caption_to_turn(target_turn, new_caption)
 
@@ -247,7 +284,7 @@ class ReplyRuntimeMixin(_OllamaChatReplyCoreBase):
                 bot_identity=resolve_bot_identity(bot=getattr(self, "bot", None), message=sent),
             )
         if cid is not None:
-            _reset_other_channel_message_count(self, cid)
+            reset_other_channel_message_count_only(self, cid)
 
     async def _build_runtime(self, message: discord.Message) -> MessageRuntime:
         cid = channel_id(message)
@@ -432,6 +469,7 @@ class ReplyRuntimeMixin(_OllamaChatReplyCoreBase):
         sent = await self._send_reply(message, build_current_time_reply(runtime.original_user_text), is_direct=is_direct)
         if sent is None:
             return True
+        consume_force_next_reply_on_sent(self, channel_id(message), message)
         self._append_sent_message(sent)
         return True
 
@@ -485,6 +523,7 @@ class ReplyRuntimeMixin(_OllamaChatReplyCoreBase):
         sent = await self._send_reply(message, reply, is_direct=is_direct)
         if sent is None:
             return True
+        consume_force_next_reply_on_sent(self, channel_id(message), message)
         self._append_sent_message(sent)
 
         weather_emotion_scores, _, weather_emotion_reason = await self._get_emotion_snapshot()

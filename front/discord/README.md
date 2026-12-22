@@ -135,8 +135,9 @@ Discord を操作するスクリプト群（Bot 本体・Cog・イベント処�
 - **調査判定の二重呼び出し解消**:
   - 事前分析（Pre-reply Analyzer）で生成された統合判定（`intent_info["research_decision"]`）が存在する場合、単独の `REPLY_RESEARCH_DECISION_MODEL` 呼び出しをバイパスして統合判定を採用し、推論遅延を削減。
   - `consultation_flag=True`（困りごと・意見募集）の場合は調査保護を優先し、統合判定による調査抑制を回避。未設定時は従来経路へ安全にフォールバック。
-- **感情LLM採点の間引き制御**:
+- **感情LLM採点の間引き制御とキュー滞留時の繰り越し（§216 / 計画書節97）**:
   - `EMOTION_LLM_SCORE_INTERVAL`（デフォルト3）および `EMOTION_LLM_SCORE_SKIP_PEAK`（デフォルト0.20）により、一定間隔かつピーク感情変化が閾値以上の場合のみ Phase 2 LLM アプレイザルを実行。それ以外は即時ヒューリスティック感情更新（Phase 1）のみで済ませ、不要なLLM推論を抑制。
+  - 採点の番（`llm_scoring=True`）が返信キュー滞留（`_reply_queue.qsize() > 0`）でスキップされた場合は、チャンネル×発言者単位で `_emotion_score_carryover` に繰り越しを保持し（`TRACE emotion: scoring deferred by queue; carryover set ...`）、次以降のピーク閾値以上の発言でカウンタ条件を待たずに LLM 採点を予定する（`TRACE emotion: carryover scoring scheduled ...`）。実採点実行時に解除され、滞留が続いて同一キーで `EMOTION_LLM_SCORE_CARRYOVER_MAX_MESSAGES`（既定 `6`）発言を過ぎた場合は破棄する（`TRACE emotion: carryover discarded after max messages ...`）。
 - **所感生成の間引き制御**:
   - 返信後の関係性一言所感生成（`_update_user_thought_async`）において、`BG_THOUGHT_UPDATE_INTERVAL`（デフォルト2）によるゲートを配備し、バックグラウンドLLM呼び出し量を半減。
 - **ターン内LLM呼び出し量の可視化ログ (`[LLM_CALL_BUDGET]`)**:

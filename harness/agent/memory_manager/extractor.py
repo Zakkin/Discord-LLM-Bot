@@ -71,6 +71,15 @@ from harness.agent.memory_manager.extractor_parts.actor_and_provenance import (
     _split_sentences_preserving_quotes,
     _token_in_actor_source,
 )
+from harness.agent.memory_manager.extractor_parts.idempotency import (
+    _build_extraction_utterance_key,
+    _check_extraction_marker,
+    _exact_memory_dedupe_key,
+    _has_exact_existing_memory,
+    _normalize_extraction_response,
+    _record_extraction_marker,
+    _safe_marker_log_key,
+)
 
 log = logging.getLogger("harness.agent.memory_manager.extractor")
 logger = log
@@ -113,11 +122,11 @@ MEMORY_EXTRACTION_SCHEMA: dict[str, Any] = {
                     "description": "保存・学習候補とする理由。主語は曖昧な『ユーザー』ではなく必ず対象のサーバーニックネーム（『〇〇』さん）を用いること",
                 },
             },
-            "required": ["should_keep", "reason"],
+            "required": ["reason"],
             "additionalProperties": False,
         },
     },
-    "required": ["should_store", "memories", "training_candidate"],
+    "required": ["memories"],
     "additionalProperties": False,
 }
 
@@ -233,6 +242,7 @@ async def extract_and_store_memory(
     user_name: str | None = None,
     user_display_name: str | None = None,
     is_reply_to_other_user: bool = False,
+    source_message_id: int | str | None = None,
 ) -> dict[str, Any] | None:
     if not cfg("MEMORY_ENABLED", True):
         return None
@@ -250,6 +260,23 @@ async def extract_and_store_memory(
 
     extract_model = _resolve_extract_model(cfg)
     persona, model = _persona_from_cfg(cfg), extract_model
+    utterance_key = _build_extraction_utterance_key(
+        guild_id=guild_id,
+        channel_id=channel_id,
+        user_id=user_id,
+        user_text=user_text,
+        source_message_id=source_message_id,
+    )
+    if utterance_key and await _check_extraction_marker(
+        store,
+        persona=persona,
+        utterance_key=utterance_key,
+    ):
+        log.info(
+            "extract_and_store_memory: skipped already-extracted utterance key=%s",
+            _safe_marker_log_key(utterance_key),
+        )
+        return None
     timeout_sec, retries, temperature = float(cfg("MEMORY_EXTRACT_TIMEOUT_SEC", 60.0)), int(cfg("MEMORY_EXTRACT_RETRIES", 2)), float(cfg("MEMORY_EXTRACT_TEMPERATURE", 0.1))
     repeat_penalty = float(cfg("MEMORY_EXTRACT_REPEAT_PENALTY", 1.15) or 1.15)
 
@@ -431,7 +458,21 @@ async def extract_and_store_memory(
         log.info("extract_and_store_memory: completed model=%s elapsed=%.2fs", model, time.perf_counter() - t0_extract)
         return None
 
+    _normalize_extraction_response(result)
+
+    if "should_store" not in result or result.get("should_store") is None:
+        result["should_store"] = False
+        log.info("[memory] schema gate defaulted: key=%s default=False", "should_store")
+
     tc = result.get("training_candidate")
+    if not isinstance(tc, dict):
+        result["training_candidate"] = {"should_keep": False, "reason": ""}
+        tc = result["training_candidate"]
+        log.info("[memory] schema gate defaulted: key=%s default=False", "training_candidate")
+    elif "should_keep" not in tc or tc.get("should_keep") is None:
+        tc["should_keep"] = False
+        log.info("[memory] schema gate defaulted: key=%s default=False", "training_candidate.should_keep")
+
     if isinstance(tc, dict) and "reason" in tc:
         tc["reason"] = normalize_memory_text(
             str(tc.get("reason") or ""),
@@ -442,11 +483,16 @@ async def extract_and_store_memory(
     user_unsafe_reason = _get_unsafe_or_banter_filter_reason(user_text, memory_type="fact")
     has_unsafe_or_banter = False
     has_hallucinated_memory = False
+    stored_count = 0
+    save_errors = 0
     if bool(result.get("should_store", False)):
         seen_extracted_contents: set[str] = set()
+        seen_exact_keys: set[tuple[str, str]] = set()
         seen_extracted_texts: list[str] = []
         for item in result.get("memories", []) or []:
             try:
+                if not isinstance(item, dict):
+                    continue
                 memory_type = str(item.get("memory_type", "")).strip()
                 content = str(item.get("content", "")).strip()
                 if content:
@@ -460,9 +506,13 @@ async def extract_and_store_memory(
                 score = _normalize_score(item.get("score", 0.0))
                 if not content or not memory_type:
                     continue
-                if content in seen_extracted_contents:
+                exact_key = _exact_memory_dedupe_key(memory_type, content)
+                if exact_key in seen_exact_keys or content in seen_extracted_contents:
+                    log.info(
+                        "extract_and_store_memory: skipped exact-duplicate memory in same run type=%s",
+                        memory_type,
+                    )
                     continue
-                seen_extracted_contents.add(content)
                 if _is_near_duplicate_memory(content, seen_extracted_texts):
                     log.warning("extract_and_store_memory: skipped near-duplicate memory content=%r", content)
                     continue
@@ -570,6 +620,21 @@ async def extract_and_store_memory(
                         )
                         continue
 
+                if await _has_exact_existing_memory(
+                    store,
+                    persona=persona,
+                    guild_id=guild_id,
+                    user_id=user_id,
+                    memory_type=memory_type,
+                    content=content,
+                ):
+                    log.info(
+                        "extract_and_store_memory: skipped exact-duplicate existing memory type=%s",
+                        memory_type,
+                    )
+                    seen_exact_keys.add(exact_key)
+                    continue
+
                 embed_model = str(cfg("OLLAMA_EMBED_MODEL", ""))
                 mem_embedding = None
                 if embed_model:
@@ -598,8 +663,12 @@ async def extract_and_store_memory(
                     for k in ("source_kind", "source_speaker", "source_quote"):
                         add_kwargs.pop(k, None)
                     await store.add_memory(**add_kwargs)
+                stored_count += 1
+                seen_exact_keys.add(exact_key)
+                seen_extracted_contents.add(content)
                 seen_extracted_texts.append(content)
             except Exception:
+                save_errors += 1
                 log.exception("extract_and_store_memory: add_memory failed item=%r", item)
 
     tc_cand = result.get("training_candidate")
@@ -623,6 +692,17 @@ async def extract_and_store_memory(
         tc_cand = result.get("training_candidate")
         if isinstance(tc_cand, dict):
             tc_cand["should_keep"] = False
+
+    if utterance_key and save_errors == 0:
+        await _record_extraction_marker(
+            store,
+            persona=persona,
+            utterance_key=utterance_key,
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            stored_count=stored_count,
+        )
 
     log.info(
         "extract_and_store_memory: completed model=%s elapsed=%.2fs",
@@ -671,6 +751,7 @@ async def maybe_extract_passive_channel_memory(
     context_lines: list[str],
     user_name: str | None = None,
     user_display_name: str | None = None,
+    source_message_id: int | str | None = None,
 ) -> bool:
     """未返信メッセージ群から軽量ルールに合致する発言（食事・行動宣言・好み等）を受動的に長期記憶へ抽出・保存する。"""
     if not cfg("MEMORY_ENABLED", True):
@@ -680,18 +761,21 @@ async def maybe_extract_passive_channel_memory(
         return False
 
     try:
-        result = await extract_and_store_memory(
-            cfg=cfg,
-            store=store,
-            guild_id=guild_id,
-            channel_id=channel_id,
-            user_id=user_id,
-            user_text=user_text,
-            assistant_text="",
-            context_lines=context_lines,
-            user_name=user_name,
-            user_display_name=user_display_name,
-        )
+        extract_kwargs: dict[str, Any] = {
+            "cfg": cfg,
+            "store": store,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "user_text": user_text,
+            "assistant_text": "",
+            "context_lines": context_lines,
+            "user_name": user_name,
+            "user_display_name": user_display_name,
+        }
+        if source_message_id is not None:
+            extract_kwargs["source_message_id"] = source_message_id
+        result = await extract_and_store_memory(**extract_kwargs)
         if isinstance(result, dict) and result.get("should_store"):
             memories = result.get("memories") or []
             return bool(memories)

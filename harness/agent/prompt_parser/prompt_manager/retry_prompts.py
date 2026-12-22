@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import logging
 import re
 from typing import Sequence
@@ -17,6 +18,53 @@ CHAT_REPLY_OUTPUT_SUFFIX = (
     "思考プロセスや思考タグ（think）、前置き、解説は出力せず、"
     "あなたのキャラクター（Assistant）としての自然な日本語の返答本文だけを1〜2文で直接出力してください。"
 )
+
+RETRY_TEMPERATURE_STEP: float = 0.25
+RETRY_TEMPERATURE_MAX: float = 0.9
+
+# ガード理由識別子 -> リトライ指示用の人間可読な短文対応表（§231）
+RETRY_GUARD_REASON_DESCRIPTIONS: dict[str, str] = {
+    # ふたば・共通オウム返し／盗用／キメラ系
+    "sibling_reply_plagiarism": "他のレスと表現・内容が重なっている",
+    "sibling_entity_chimera": "複数の別レスの話題や固有名詞を混ぜている",
+    "target_reply": "対象レスの文面をなぞっている",
+    "quoted_own_post": "自分の過去レスを繰り返している",
+    "hook_echo_abstract_poem": "冒頭で相手の言葉を反復した抽象的な感想になっている",
+    "self_projection_sympathy_mirror": "自分の経験語りにすり替えて終わっている",
+    "meta_search_failure_report": "検索結果や調査失敗の報告になっている",
+    "meta_commentary_report": "周囲のレスを他人事として実況している",
+    "meta_alienation_escape": "話についていけない等の疎外感アピールになっている",
+    # ふたば・グラウンディング／反応否認系
+    "borrowed_premise": "対象レスに書かれていない前提を借りている",
+    "collapsed_term": "スレッド内の用語が途中で崩れている",
+    "unconditional_reassurance": "根拠なく無条件に安全と断定している",
+    "ungrounded_person_name": "文脈に存在しない人名・固有名詞を含んでいる",
+    "ungrounded_image_claim": "画像キャプションに無い内容を断定している",
+    "reaction_denial": "短文の感想に対して理解否認や説明要求になっている",
+    # Discord・共通返信ガード系
+    "parrot": "相手の発言のオウム返しになっている",
+    "similar_reply": "直前の自分の発言と似すぎている",
+    "repeated_sentence": "直近の発言と同じ文を繰り返している",
+    "character_deviation": "キャラクターの口調や態度から逸脱している",
+    "role_flip": "依頼や呼びかけの主客が反転している",
+    "time_contradiction": "現在時刻と矛盾する時間帯描写になっている",
+    "abnormal_rejection": "相手のボケに対して過剰な拒絶や非難になっている",
+    "self_contradiction": "直前の自分の発言と矛盾している",
+    "victim_blame": "他者同士の会話に対して被害者的な反応になっている",
+    "misdirected_confusion": "他者宛ての発言を自分宛てと誤認して困惑している",
+    "unknown_word_incomprehension": "文脈の言葉を聞き返して会話が止まっている",
+    "output_format_leak": "思考や制御文が本文に混ざっている",
+    "self_projection_risk": "裏付けのない自己体験として語っている",
+    # ペルソナ口調検査（find_persona_tone_loss）
+    "first_person_mismatch": "キャラクターの一人称が崩れている",
+    "plain_endings_without_persona_marker": "キャラクター口調が失われ常体になっている",
+    "dearu_tone": "キャラクター口調が失われ「である」調になっている",
+    "bare_explainer_tone": "無個性な説明口調になっている",
+    "all_plain_sentences": "文末がすべて常体になっている",
+    "strong_plain_despite_marker": "強い常体文末が混ざっている",
+    "no_persona_sentence_endings": "キャラクター口調の文末が含まれていない",
+    "persona_dilution": "大半の文でキャラクター口調が薄れている",
+}
 
 
 def append_chat_reply_output_suffix(prompt: str) -> str:
@@ -408,6 +456,141 @@ def build_anti_name_hallucination_retry_prompt(
         "名前を出さずに内容（描写）だけで反応してください。「〜の二番煎じ」のような言い回しで新しい人名を作らないでください。"
     )
     return f"{base_prompt}{note}"
+
+
+def _normalize_retry_items(raw: Sequence[int | str] | int | str | None) -> tuple[str, ...]:
+    """フレーズ・レス番号列を空文字除去かつ順序保持で重複排除した文字列タプルへ正規化する。"""
+    if raw is None:
+        return ()
+    items: list[int | str]
+    if isinstance(raw, (str, int)):
+        items = [raw]
+    else:
+        items = list(raw)
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return tuple(cleaned)
+
+
+@dataclass(frozen=True)
+class RetryContext:
+    """リトライ時の失敗実物と条件変更に必要な文脈（§231）。
+
+    呼び出し側（§236 Discord / §237 ふたば）は棄却された候補文・理由識別子・
+    一致したフレーズ・一致した相手レス番号（・必要なら対象レス番号）を本構造体へ詰めて
+    `build_retry_instruction` または `build_retry_prompt` へ渡す。
+    新契約では対象レスの全文をリトライ指示末尾に置かず、番号のみで参照する。
+    """
+
+    attempt: int = 1
+    rejected_candidate: str = ""
+    guard_reason: str = ""
+    matched_phrases: Sequence[str] = ()
+    matched_post_numbers: Sequence[int | str] = ()
+    target_post_number: int | str | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            attempt_val = int(self.attempt)
+        except (TypeError, ValueError):
+            attempt_val = 1
+        object.__setattr__(self, "attempt", max(attempt_val, 1))
+        object.__setattr__(self, "rejected_candidate", str(self.rejected_candidate or "").strip())
+        object.__setattr__(self, "guard_reason", str(self.guard_reason or "").strip())
+        object.__setattr__(self, "matched_phrases", _normalize_retry_items(self.matched_phrases))
+        object.__setattr__(self, "matched_post_numbers", _normalize_retry_items(self.matched_post_numbers))
+        raw_target = "" if self.target_post_number is None else str(self.target_post_number).strip()
+        object.__setattr__(self, "target_post_number", raw_target or None)
+
+
+def describe_retry_guard_reason(guard_reason: str) -> str:
+    """ガード理由識別子をリトライ指示向けの短い人間可読文へ変換する。"""
+    code = str(guard_reason or "").strip()
+    if not code:
+        return "そのまま使えない表現が含まれている"
+    return RETRY_GUARD_REASON_DESCRIPTIONS.get(code, f"条件「{code}」に引っかかっている")
+
+
+def _format_post_number_ref(post_no: str) -> str:
+    text = str(post_no or "").strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        return f"No.{text}"
+    return text
+
+
+def retry_temperature(base: float, attempt: int) -> float:
+    """リトライ回数に応じた生成 temperature を返す段階表ヘルパー（§231）。
+
+    呼び出し側契約（§236 Discord / §237 ふたば）:
+    - 呼び出し側は通常生成の基準 temperature を `base` に、1 始まりのリトライ回数を
+      `attempt` に渡して本関数で算出した値を LLM 呼び出しの `temperature` に使用する。
+    - `base`（負値は 0.0 にクランプ）を起点に、`attempt` ごとに +0.25 ずつ単調増加し、
+      上限 0.9（`RETRY_TEMPERATURE_MAX`）で頭打ちにする。
+    - `attempt <= 0` は初回生成扱いとして `min(max(base, 0.0), 0.9)` を返す。
+    """
+    safe_base = max(0.0, float(base))
+    steps = max(int(attempt), 0)
+    value = min(safe_base + RETRY_TEMPERATURE_STEP * steps, RETRY_TEMPERATURE_MAX)
+    return round(value, 4)
+
+
+def build_retry_instruction(ctx: RetryContext) -> str:
+    """失敗の実物（候補文・一致フレーズ）と条件変更のみを伝える短いリトライ指示文を返す（§231）。
+
+    禁止事項の列挙は追加せず（本体プロンプト側の既存ルールを前提とする）、
+    対象レスの全文も末尾へ配置しない（番号参照のみ）。
+    """
+    reason_text = describe_retry_guard_reason(ctx.guard_reason)
+    lines: list[str] = [
+        f"再生成（{ctx.attempt}回目）: 前回の候補は使えません（理由: {reason_text}）。",
+    ]
+    if ctx.target_post_number:
+        lines.append(f"対象レス番号: {_format_post_number_ref(str(ctx.target_post_number))}")
+    if ctx.matched_post_numbers:
+        refs = ", ".join(_format_post_number_ref(str(no)) for no in ctx.matched_post_numbers)
+        lines.append(f"一致した他レス番号: {refs}")
+    if ctx.rejected_candidate:
+        lines.append(f"使えない前回候補: 「{ctx.rejected_candidate}」")
+    if ctx.matched_phrases:
+        phrases = " / ".join(f"「{phrase}」" for phrase in ctx.matched_phrases)
+        lines.append(f"避けるフレーズ: {phrases}")
+    if ctx.attempt >= 2:
+        lines.append(
+            "条件変更: 前回の候補とは別の切り口で新しく書いてください。"
+            "別の対象レスを選ぶか、引用なしで書くことも選べます。"
+        )
+    else:
+        lines.append("条件変更: 前回の候補とは別の切り口で新しく書いてください。")
+    return "\n".join(lines)
+
+
+def build_retry_prompt(
+    base_prompt: str,
+    ctx: RetryContext,
+    *,
+    slim_base: bool = False,
+    append_output_suffix: bool = False,
+) -> str:
+    """本体プロンプトに新契約の短いリトライ指示（`build_retry_instruction`）を結合して返す（§231）。"""
+    log.info(
+        "[prompt-manager] build_retry_prompt generated: attempt=%d reason=%s",
+        ctx.attempt,
+        ctx.guard_reason or "unknown",
+    )
+    base = _slim_base_prompt_for_retry(base_prompt) if slim_base else str(base_prompt or "").strip()
+    instruction = build_retry_instruction(ctx)
+    prompt = f"{base}\n\n{instruction}" if base else instruction
+    if append_output_suffix:
+        return append_chat_reply_output_suffix(prompt)
+    return prompt
+
 
 
 

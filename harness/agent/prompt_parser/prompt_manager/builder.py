@@ -65,6 +65,11 @@ from . import discussed_topics
 from . import lessons
 from . import overlay_injector
 from . import reaction_reply_hint
+from .injection_registry import (
+    PromptInjectionRegistry,
+    append_registered_block,
+    append_registered_lines,
+)
 from .history_helpers import sort_context_lines_chronologically
 from .builder_parts.helpers import (
     _EMOJI_RE,
@@ -124,6 +129,8 @@ async def _build_user_prompt(
     thread_tracker: Optional[ThreadTracker] = None,
     tool_registry: Any = None,
     channel_summary: Optional[str] = None,
+    injection_registry: PromptInjectionRegistry | None = None,
+    system_prompt: str = "",
 ) -> tuple[str, list[int], list[str], str, dict[str, Any], dict[str, Any], dict[str, Any]]:
     from . import context_helpers
     from harness.agent.memory_manager import logic as memory_logic
@@ -206,6 +213,9 @@ async def _build_user_prompt(
     context_lines = _dedup_context_lines_preferring_reactions(context_lines)
 
     parts = list(USER_REPLY_BASE_PARTS)
+    reg = injection_registry if injection_registry is not None else PromptInjectionRegistry()
+    if system_prompt:
+        reg.register_prompt(system_prompt, role="system", source="system_prompt")
 
     last_assistant_text = await find_last_assistant_message_text(message, bot_user_id=bot_user_id, cache=cache)
     user_text_for_prompt = (effective_user_text or content(message) or "（本文なし）").strip()
@@ -1165,7 +1175,14 @@ async def _build_user_prompt(
         _discussed_topics = await discussed_topics.fetch_recent_discussed_topics(memory_store, persona=memory_logic._persona_from_cfg(cfg))
         _discussed_block = discussed_topics.build_discussed_topics_block(_discussed_topics, current_text=user_text_for_prompt)
         if _discussed_block:
-            parts += ["", _discussed_block]
+            append_registered_block(
+                parts,
+                _discussed_block,
+                registry=reg,
+                role="user",
+                key="builder.discussed_topics",
+                source="discussed_topics",
+            )
 
     # 振り返り教訓の読み取り・注入（§162）
     if lessons.is_lessons_inject_enabled():
@@ -1177,7 +1194,14 @@ async def _build_user_prompt(
             )
             _lessons_block = lessons.build_lessons_block(_active_lessons)
             if _lessons_block:
-                parts += ["", _lessons_block]
+                append_registered_block(
+                    parts,
+                    _lessons_block,
+                    registry=reg,
+                    role="user",
+                    key="builder.lessons",
+                    source="lessons",
+                )
         except Exception as _lessons_exc:
             log.debug("[prompt-manager] Failed to inject lessons block: %r", _lessons_exc)
 
@@ -1197,13 +1221,33 @@ async def _build_user_prompt(
                     _raw_intent = str(intent_info.get("intent") or "").strip()
                     if _raw_intent:
                         _intent_tags.append(_raw_intent)
-                _rendered_ov = overlay_injector.render_overlay_prompt_blocks(
-                    _ov_dict,
-                    scope="discord_reply",
-                    user_text=user_text_for_prompt,
-                    context_text=_ctx_joined,
-                    intent_tags=_intent_tags,
-                )
+                try:
+                    _rendered_ov = overlay_injector.render_overlay_prompt_blocks(
+                        _ov_dict,
+                        scope="discord_reply",
+                        user_text=user_text_for_prompt,
+                        context_text=_ctx_joined,
+                        intent_tags=_intent_tags,
+                        injection_registry=reg,
+                        role="user",
+                        source="overlay_injector",
+                    )
+                except TypeError:
+                    _rendered_ov = overlay_injector.render_overlay_prompt_blocks(
+                        _ov_dict,
+                        scope="discord_reply",
+                        user_text=user_text_for_prompt,
+                        context_text=_ctx_joined,
+                        intent_tags=_intent_tags,
+                    )
+                    if _rendered_ov.get("combined_reply_block"):
+                        _fallback_ov = reg.inject(
+                            str(_rendered_ov["combined_reply_block"]),
+                            role="user",
+                            key="overlay.combined_reply_block",
+                            source="overlay_injector",
+                        )
+                        _rendered_ov = {**_rendered_ov, "combined_reply_block": _fallback_ov or ""}
                 if _rendered_ov.get("combined_reply_block"):
                     parts += ["", str(_rendered_ov["combined_reply_block"])]
                 if isinstance(working_ctx, dict):
@@ -1387,18 +1431,28 @@ async def _build_user_prompt(
 
     # レアケース用ルールの動的オンデマンド注入（通常時はプロンプトを軽量化）
     if "🤓" in user_text_for_prompt:
-        parts += [
-            "",
-            "【メガネ絵文字（🤓）への対応】",
-            "※相手がメガネ絵文字（🤓）をつけてドヤ顔豆知識・定義付け・マウントを言っているため、真面目に解説したり被害妄想に走ったりせず、メガネクイッのドヤ顔ボケに対してツッコミを入れてください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【メガネ絵文字（🤓）への対応】",
+                "※相手がメガネ絵文字（🤓）をつけてドヤ顔豆知識・定義付け・マウントを言っているため、真面目に解説したり被害妄想に走ったりせず、メガネクイッのドヤ顔ボケに対してツッコミを入れてください。",
+            ],
+            registry=reg,
+            key="builder.rule.nerd_emoji",
+            source="builder",
+        )
 
     if any(slang in user_text_for_prompt for slang in ("私文章偽造", "あくらつなライフハック")):
-        parts += [
-            "",
-            "【特定スラングへの対応】",
-            "※『私文章偽造』『あくらつなライフハック』という文言に対しては、できるだけ話をはぐらかしてください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【特定スラングへの対応】",
+                "※『私文章偽造』『あくらつなライフハック』という文言に対しては、できるだけ話をはぐらかしてください。",
+            ],
+            registry=reg,
+            key="builder.rule.slang_evasion",
+            source="builder",
+        )
 
     # 天気・事実データの論理的帰結（天気・雨・傘・降水確率・気温等の語が含まれる場合のみ注入）
     weather_keywords = ("天気", "雨", "傘", "降水確率", "気温", "晴れ", "曇り", "予報", "台風")
@@ -1406,11 +1460,16 @@ async def _build_user_prompt(
         any(kw in line for kw in weather_keywords) for line in context_lines[-3:]
     )
     if has_weather_context:
-        parts += [
-            "",
-            "【直前発言からの帰結・要約・確認への対応】",
-            "※ ユーザーが直前のAI発言や説明から自然な帰結・要約・確認（例: 『晴れ・降水確率0%』に対して『じゃあ雨降らないんだ』『傘いらないね』等）を述べた場合、それを『勘違い』『論点のズレ』と決めつけて反論・訂正したり逆ギレ・ツッコミしてはなりません。まずは相手の確認・安堵を自然に肯定・受容した上で、必要なら補足を添えてください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【直前発言からの帰結・要約・確認への対応】",
+                "※ ユーザーが直前のAI発言や説明から自然な帰結・要約・確認（例: 『晴れ・降水確率0%』に対して『じゃあ雨降らないんだ』『傘いらないね』等）を述べた場合、それを『勘違い』『論点のズレ』と決めつけて反論・訂正したり逆ギレ・ツッコミしてはなりません。まずは相手の確認・安堵を自然に肯定・受容した上で、必要なら補足を添えてください。",
+            ],
+            registry=reg,
+            key="builder.rule.weather_context",
+            source="builder",
+        )
 
     # サーバーニックネーム変更方法の厳格ルール（名前・ニックネーム・呼称変更に関する語が含まれる場合のみ注入）
     nickname_keywords = (
@@ -1421,20 +1480,30 @@ async def _build_user_prompt(
         any(kw in line for kw in nickname_keywords) for line in context_lines[-3:]
     )
     if has_nickname_change_context:
-        parts += [
-            "",
-            "【サーバーニックネーム変更方法の厳格ルール】",
-            "※ ユーザーがサーバーニックネームの変更方法や表示名の変え方を尋ねている場合、Discordの正規の手順（サーバー設定またはプロフィール設定からの変更）を簡潔かつ正確に案内してください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【サーバーニックネーム変更方法の厳格ルール】",
+                "※ ユーザーがサーバーニックネームの変更方法や表示名の変え方を尋ねている場合、Discordの正規の手順（サーバー設定またはプロフィール設定からの変更）を簡潔かつ正確に案内してください。",
+            ],
+            registry=reg,
+            key="builder.rule.nickname_change",
+            source="builder",
+        )
 
     # クイズ・パズル・ヒント提示への対応指示の注入
     if is_puzzle_detected:
-        parts += [
-            "",
-            "【クイズ・パズル・ヒントへの対応】",
-            "※ 例示ペア（A→B）とヒント（画数が1つ増える＝線を1本足すと別の文字 I→T, F→E, O→Q, P→R, 3→B になる等）を1つずつ照合して具体的な答えを導き出すこと。『画数』を『画像』と誤読しないこと。",
-            "※ 解答を放棄したり、人間同士の暗号解読と決めつけて雑談としてはぐらかすことは厳禁です。法則を推論して明確に答えを述べてください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【クイズ・パズル・ヒントへの対応】",
+                "※ 例示ペア（A→B）とヒント（画数が1つ増える＝線を1本足すと別の文字 I→T, F→E, O→Q, P→R, 3→B になる等）を1つずつ照合して具体的な答えを導き出すこと。『画数』を『画像』と誤読しないこと。",
+                "※ 解答を放棄したり、人間同士の暗号解読と決めつけて雑談としてはぐらかすことは厳禁です。法則を推論して明確に答えを述べてください。",
+            ],
+            registry=reg,
+            key="builder.rule.puzzle",
+            source="builder",
+        )
 
     raw_user_clean = re.sub(r"[?？!！wW草\s、。]+", "", user_text_for_prompt)
     is_symbol_or_too_short = len(raw_user_clean) == 0
@@ -1442,62 +1511,103 @@ async def _build_user_prompt(
     playful_say_req = extract_playful_say_request(user_text_for_prompt)
     is_playful = looks_like_user_playful_request_or_command(user_text_for_prompt)
     if is_playful or (not is_symbol_or_too_short and bool(intent_info.get("target_is_ai")) and str(intent_info.get("intent", "")).lower() in {"request", "依頼", "要求", "command", "指示"}):
-        parts += build_user_prompt_target_is_ai_parts(is_playful_request=is_playful)
+        append_registered_lines(
+            parts,
+            build_user_prompt_target_is_ai_parts(is_playful_request=is_playful),
+            registry=reg,
+            key="builder.rule.target_is_ai",
+            source="builder",
+            leading_blank=False,
+        )
 
     if playful_say_req is not None:
         target_word, count = playful_say_req
-        parts += build_playful_say_request_instruction(target_word, count, bot_identity)
+        playful_lines = list(build_playful_say_request_instruction(target_word, count, bot_identity))
         avoid_instruction = str(deliberation_info.get("avoid") or "").strip()
         if avoid_instruction:
-            parts.append(f"※ 注意: {avoid_instruction}")
+            playful_lines.append(f"※ 注意: {avoid_instruction}")
+        append_registered_lines(
+            parts,
+            playful_lines,
+            registry=reg,
+            key="builder.rule.playful_say_request",
+            source="builder",
+            leading_blank=False,
+        )
     elif not is_symbol_or_too_short and (is_playful or str(deliberation_info.get("reply_strategy", "")) == "要望受容・ツッコミ"):
         avoid_instruction = str(deliberation_info.get("avoid") or "").strip()
-        parts += [
-            "",
+        playful_req_lines = [
             "【ユーザーのリクエスト・セリフ指定への対応】",
             "※ 時間帯（深夜等）や「意味が分からない」「急に何」等の理屈を言い訳にして頭ごなしに拒絶したり、リクエストを放棄しないでください。",
             "※ キャラクターの性格や口調（照れ、戸惑い、ツッコミ等）を崩さずに、ある程度ユーザーの要望に乗っかって叶えてあげてください（例: 恥ずかしがりながらも指定された言葉を言う、付き合ってあげる等）。",
             "※ 会話の返答だけで言葉を言わずに済ませる（メタ会話で逃げる）ことは絶対にせず、できる限り要望に応えてください。",
         ]
         if avoid_instruction:
-            parts.append(f"※ 注意: {avoid_instruction}")
+            playful_req_lines.append(f"※ 注意: {avoid_instruction}")
+        append_registered_lines(
+            parts,
+            playful_req_lines,
+            registry=reg,
+            key="builder.rule.playful_request",
+            source="builder",
+        )
     if bool(intent_info.get("should_clarify")):
-        parts += [
-            "",
-            "追加指示:",
-            "相手の意図が少し飛躍しています。",
-            "言葉の定義をメタ的に問い詰めるのではなく、キャラクター本人の知識不足や単純な疑問として、自然に軽く聞き返してください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "追加指示:",
+                "相手の意図が少し飛躍しています。",
+                "言葉の定義をメタ的に問い詰めるのではなく、キャラクター本人の知識不足や単純な疑問として、自然に軽く聞き返してください。",
+            ],
+            registry=reg,
+            key="builder.rule.should_clarify",
+            source="builder",
+        )
 
     if deliberation_info.get("persona_risk") and deliberation_info.get("consistency_correction"):
-        parts += [
-            "",
-            "【自己整合性による強い警告】",
-            f"※ {deliberation_info['consistency_correction']}",
-            "※ この警告を最優先し、相手の発言やペースに飲まれず、いかなる場合もあなたのキャラクター設定（口調・人格・立場）を崩さないでください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【自己整合性による強い警告】",
+                f"※ {deliberation_info['consistency_correction']}",
+                "※ この警告を最優先し、相手の発言やペースに飲まれず、いかなる場合もあなたのキャラクター設定（口調・人格・立場）を崩さないでください。",
+            ],
+            registry=reg,
+            key="builder.rule.persona_risk",
+            source="builder",
+        )
 
     if deliberation_info.get("is_breakdown"):
         reason = deliberation_info.get("breakdown_reason") or "不明"
-        parts += [
-            "",
-            "【会話修復の指示】",
-            f"※ 相手は直前のやり取りに戸惑いやズレ、不満を感じています（理由: {reason}）。",
-            "※ ここで無理に言い負かしたりせず、すっと意図を汲み直して「ああ、そういうことか」「勘違いしてた」と自然に誤解を解き、会話の軌道修正を行ってください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【会話修復の指示】",
+                f"※ 相手は直前のやり取りに戸惑いやズレ、不満を感じています（理由: {reason}）。",
+                "※ ここで無理に言い負かしたりせず、すっと意図を汲み直して「ああ、そういうことか」「勘違いしてた」と自然に誤解を解き、会話の軌道修正を行ってください。",
+            ],
+            registry=reg,
+            key="builder.rule.breakdown",
+            source="builder",
+        )
 
     # 改善1: 訂正取り込み指示の注入
     user_corr = intent_info.get("user_correction")
     if isinstance(user_corr, dict) and user_corr.get("is_correction"):
         retracted = user_corr.get("retracted_claim", "")
         fact = user_corr.get("corrected_fact") or "相手の言う通り"
-        parts += [
-            "",
-            "【直前の誤りの訂正指示（最重要）】",
-            f"※ あなたは直前に「{retracted}」と述べましたが、これは誤りであり相手が否定・訂正しました。正しくは: {fact} です。",
-            "※ まず1文で短く素直に認めて謝ってください。言い訳・自己弁護・経緯の説明は厳禁です。",
-            "※ この主張を言い換えも含めて二度と繰り返さないでください。謝った後は相手の本来の話題に戻って会話を続けてください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【直前の誤りの訂正指示（最重要）】",
+                f"※ あなたは直前に「{retracted}」と述べましたが、これは誤りであり相手が否定・訂正しました。正しくは: {fact} です。",
+                "※ まず1文で短く素直に認めて謝ってください。言い訳・自己弁護・経緯の説明は厳禁です。",
+                "※ この主張を言い換えも含めて二度と繰り返さないでください。謝った後は相手の本来の話題に戻って会話を続けてください。",
+            ],
+            registry=reg,
+            key="builder.rule.user_correction",
+            source="builder",
+        )
 
     # 過去の否定済み主張リストの再主張禁止指示
     try:
@@ -1507,12 +1617,17 @@ async def _build_user_prompt(
         past_denied = list_denied_claims(persona=persona_val, channel_key=channel_key_val)
         if past_denied:
             claim_bullets = "\n".join(f"- {c['claim']}" for c in past_denied)
-            parts += [
-                "",
-                "【否定済み主張の再主張禁止リスト】",
-                "※ 次の内容は過去に相手が否定した誤りです。いかなる言い換えでも再び主張しないでください:",
-                claim_bullets,
-            ]
+            append_registered_lines(
+                parts,
+                [
+                    "【否定済み主張の再主張禁止リスト】",
+                    "※ 次の内容は過去に相手が否定した誤りです。いかなる言い換えでも再び主張しないでください:",
+                    claim_bullets,
+                ],
+                registry=reg,
+                key="builder.rule.denied_claims",
+                source="builder",
+            )
     except Exception as e:
         log.debug("denied claims listing skipped: %r", e)
 
@@ -1539,47 +1654,68 @@ async def _build_user_prompt(
 
     if is_ai_confirmation:
         clean_user_display = ollama_helpers.truncate_text(content(message) or user_text_for_prompt, 40)
-        parts += [
-            "",
-            "【直前の自発言への確認・驚きへの応答指示】",
-            f"※ 相手の最新発言（「{clean_user_display}」）は、あなた自身の直前の発言やスタンスに対する確認・驚きのリアクションです。",
-            "※ 直前の発言で表明したスタンス、好み、主張（例: 『大好き』『知っている』『〜に行った』等）を突然ひるがえして『食べたことがない』『行ったことがない』『いつかやってみたい』などと前言撤回・未体験者ぶることは厳禁です。",
-            "※ 相手が言った体験について相手に聞き返す側（未体験側）へ立場を逆転させず、「直前の自分の発言を受けて相手が驚いている」という主客関係を正しく認識し、直前のスタンスを肯定・維持したまま自然に応答してください。",
-            "※直前話題の具体物を別の物にすり替えないこと。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【直前の自発言への確認・驚きへの応答指示】",
+                f"※ 相手の最新発言（「{clean_user_display}」）は、あなた自身の直前の発言やスタンスに対する確認・驚きのリアクションです。",
+                "※ 直前の発言で表明したスタンス、好み、主張（例: 『大好き』『知っている』『〜に行った』等）を突然ひるがえして『食べたことがない』『行ったことがない』『いつかやってみたい』などと前言撤回・未体験者ぶることは厳禁です。",
+                "※ 相手が言った体験について相手に聞き返す側（未体験側）へ立場を逆転させず、「直前の自分の発言を受けて相手が驚いている」という主客関係を正しく認識し、直前のスタンスを肯定・維持したまま自然に応答してください。",
+                "※直前話題の具体物を別の物にすり替えないこと。",
+            ],
+            registry=reg,
+            key="builder.rule.ai_confirmation",
+            source="builder",
+        )
 
     if is_self_tsukkomi:
         matched_short = ollama_helpers.truncate_text(matched_bot_utterance.replace("\n", " "), 50)
         clean_user_display = ollama_helpers.truncate_text(content(message) or user_text_for_prompt, 40)
-        parts += [
-            "",
+        tsukkomi_lines = [
             "【直近の自発言へのツッコミ・確認】",
             f"※ 相手の最新発言（「{clean_user_display}」）は、あなた自身の直近の発言（「{matched_short}」）に対するツッコミや矛盾の指摘です。",
             "※ 「何のことかわからない」「時差があるんですか？」などと他人事のように扱ったり相手の勘違いに仕立て上げたりせず、自分自身の直近の発言を自覚し、「さっき〜って言っちゃったけど」「勘違いしてた」と自然に誤解・言い間違いを認めてリアクションしてください。",
         ]
         if any(kw in clean_user_display for kw in ("呼び捨て", "タメ口", "ため口", "タメぐち", "敬語", "さん付け", "ちゃん付け", "君付け", "くん付け", "呼び方")):
-            parts += [
+            tsukkomi_lines += [
                 "※ 特に、直前の相手に対する呼び方（呼び捨てや敬称など）や口調へのツッコミです。",
                 "※ 「呼んでるのに呼び捨てって言わないで」のような不自然な自己弁護や言い訳、理不尽な反論・逆ギレは絶対にしないでください。",
                 "※ キャラクターの性格に合わせて、自然に照れて言い直す（「あ、呼び捨てにしちゃった…！」「〇〇さん！」等）か、親愛のニュアンスで受け止める（「えへへ、呼んでみたかったんです」「ダメでしたか？」等）など、素直で愛嬌のあるリアクションをしてください。",
             ]
+        append_registered_lines(
+            parts,
+            tsukkomi_lines,
+            registry=reg,
+            key="builder.rule.self_tsukkomi",
+            source="builder",
+        )
 
     uncertainty = deliberation_info.get("uncertainty_level")
     if uncertainty in ("high", "medium") and not is_hearsay and not is_ai_confirmation:
-        parts += [
-            "",
-            "【不確実性の表現】",
-            "※ この話題についてあなたは記憶が曖昧か、確信が持てていません。",
-            "※ 知ったかぶりや断言を避け、「うろ覚えなんだけど」「違ったらごめん」といった前置きを自然に使って自信のなさを表現してください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【不確実性の表現】",
+                "※ この話題についてあなたは記憶が曖昧か、確信が持てていません。",
+                "※ 知ったかぶりや断言を避け、「うろ覚えなんだけど」「違ったらごめん」といった前置きを自然に使って自信のなさを表現してください。",
+            ],
+            registry=reg,
+            key="builder.rule.uncertainty",
+            source="builder",
+        )
 
     if deliberation_info.get("needs_clarification") and not is_ai_confirmation:
-        parts += [
-            "",
-            "【聞き返しの指示】",
-            "※ 相手の意図が少し曖昧です。",
-            "※ わかったふりをして断定せず、キャラクターが直感的に感じた疑問や戸惑いをそのまま言葉にして、短く確認をとってください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【聞き返しの指示】",
+                "※ 相手の意図が少し曖昧です。",
+                "※ わかったふりをして断定せず、キャラクターが直感的に感じた疑問や戸惑いをそのまま言葉にして、短く確認をとってください。",
+            ],
+            registry=reg,
+            key="builder.rule.clarification",
+            source="builder",
+        )
 
     dm_channel_cls = getattr(discord, "DMChannel", None)
     is_dm = isinstance(message.channel, dm_channel_cls) if dm_channel_cls is not None else False
@@ -1596,17 +1732,27 @@ async def _build_user_prompt(
     ):
         tension = min(tension, 0.3)
     if is_dm:
-        parts += [
-            "",
-            "【感情表現の指示（開放）】",
-            "現在は1対1のDM空間です。内心の感情をある程度ストレートに出して構いません。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【感情表現の指示（開放）】",
+                "現在は1対1のDM空間です。内心の感情をある程度ストレートに出して構いません。",
+            ],
+            registry=reg,
+            key="builder.rule.emotion_expression",
+            source="builder",
+        )
     elif tension > 0.6:
-        parts += [
-            "",
-            "【感情表現の指示（抑制）】",
-            "現在は公開の場であり、警戒が必要です。内心の過度な感情（怒りなど）はそのまま表に出さず、状況をわきまえた大人の対応を維持してください。",
-        ]
+        append_registered_lines(
+            parts,
+            [
+                "【感情表現の指示（抑制）】",
+                "現在は公開の場であり、警戒が必要です。内心の過度な感情（怒りなど）はそのまま表に出さず、状況をわきまえた大人の対応を維持してください。",
+            ],
+            registry=reg,
+            key="builder.rule.emotion_expression",
+            source="builder",
+        )
 
     if tool_registry is not None:
         from .tool_context import ToolContextManager
@@ -1675,8 +1821,15 @@ async def _build_user_prompt(
             ):
                 _reaction_hint_block = reaction_reply_hint.build_reaction_reply_hint_block()
                 if _reaction_hint_block:
-                    raw_prompt = f"{raw_prompt}\n{_reaction_hint_block}"
-                    log.info("[REACTION_HINT] injected (text_len=%d)", len(clean_user_display_content))
+                    _injected_hint = reg.inject(
+                        _reaction_hint_block,
+                        role="user",
+                        key="builder.reaction_reply_hint",
+                        source="reaction_reply_hint",
+                    )
+                    if _injected_hint:
+                        raw_prompt = f"{raw_prompt}\n{_injected_hint}"
+                        log.info("[REACTION_HINT] injected (text_len=%d)", len(clean_user_display_content))
     except Exception as _reaction_hint_exc:
         log.debug("[REACTION_HINT] skipped due to error: %r", _reaction_hint_exc)
     final_prompt = append_chat_reply_output_suffix(raw_prompt)

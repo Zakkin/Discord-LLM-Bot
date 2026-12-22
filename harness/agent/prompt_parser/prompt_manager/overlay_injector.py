@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ollama_bot.common.config_helpers import cfg_bool, cfg_int
+from .injection_registry import PromptInjectionRegistry
 
 log = logging.getLogger("harness.agent.prompt_manager.overlay_injector")
 
@@ -327,6 +328,10 @@ def render_overlay_prompt_blocks(
     context_text: str = "",
     intent_tags: Sequence[str] = (),
     max_chars: int | None = None,
+    injection_registry: PromptInjectionRegistry | None = None,
+    role: str = "user",
+    source: str = "overlay_injector",
+    register_keys: Sequence[str] = ("guardrails", "skills"),
 ) -> dict[str, Any]:
     """オーバーレイ辞書から各プロンプト注入ブロックと発火スキル ID 一覧を決定的に組み立てる（fail-open）。"""
     try:
@@ -403,6 +408,54 @@ def render_overlay_prompt_blocks(
             if selected_skill_lines
             else ""
         )
+
+        if injection_registry is not None:
+            active_keys = set(register_keys or ())
+            if "guardrails" in active_keys and guardrails_block:
+                if (
+                    injection_registry.inject(
+                        guardrails_block,
+                        role=role,
+                        key="overlay.guardrails",
+                        source=f"{source}.guardrails",
+                    )
+                    is None
+                ):
+                    guardrails_block = ""
+            if "skills" in active_keys and skills_block:
+                if (
+                    injection_registry.inject(
+                        skills_block,
+                        role=role,
+                        key="overlay.skills",
+                        source=f"{source}.skills",
+                    )
+                    is None
+                ):
+                    skills_block = ""
+                    fired_skill_ids = []
+            if "tool_guidance" in active_keys and tool_guidance_block:
+                if (
+                    injection_registry.inject(
+                        tool_guidance_block,
+                        role=role,
+                        key="overlay.tool_guidance",
+                        source=f"{source}.tool_guidance",
+                    )
+                    is None
+                ):
+                    tool_guidance_block = ""
+            if "inspector_hints" in active_keys and inspector_hints_block:
+                if (
+                    injection_registry.inject(
+                        inspector_hints_block,
+                        role=role,
+                        key="overlay.inspector_hints",
+                        source=f"{source}.inspector_hints",
+                    )
+                    is None
+                ):
+                    inspector_hints_block = ""
 
         if guardrails_block and skills_block:
             combined_reply_block = f"{guardrails_block}\n\n{skills_block}"

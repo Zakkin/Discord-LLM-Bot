@@ -1,6 +1,7 @@
 """危険信号判定および中位モデルによる意味レベル返信ガード"""
 from __future__ import annotations
 
+import asyncio
 import difflib
 import importlib
 import json
@@ -657,6 +658,155 @@ def _extract_lessons_block_body(lessons_block: str | None) -> str:
     return "\n".join(lines).strip()
 
 
+_INSPECTION_STATS: dict[str, Any] = {
+    "succeeded": 0,
+    "failed": 0,
+    "fail_open": 0,
+    "retried": 0,
+    "retry_succeeded": 0,
+    "fail_open_by_reason": {},
+}
+
+
+def get_semantic_inspection_stats() -> dict[str, Any]:
+    """意味検査の成功・失敗・fail-open 回数のプロセス内スナップショットを返す。"""
+    return {
+        "succeeded": int(_INSPECTION_STATS["succeeded"]),
+        "failed": int(_INSPECTION_STATS["failed"]),
+        "fail_open": int(_INSPECTION_STATS["fail_open"]),
+        "retried": int(_INSPECTION_STATS["retried"]),
+        "retry_succeeded": int(_INSPECTION_STATS["retry_succeeded"]),
+        "fail_open_by_reason": dict(_INSPECTION_STATS["fail_open_by_reason"]),
+    }
+
+
+def reset_semantic_inspection_stats() -> None:
+    """意味検査のプロセス内カウンタを初期化する。"""
+    _INSPECTION_STATS["succeeded"] = 0
+    _INSPECTION_STATS["failed"] = 0
+    _INSPECTION_STATS["fail_open"] = 0
+    _INSPECTION_STATS["retried"] = 0
+    _INSPECTION_STATS["retry_succeeded"] = 0
+    _INSPECTION_STATS["fail_open_by_reason"] = {}
+
+
+def _record_inspection_outcome(
+    *, succeeded: bool, retried: bool, fail_open_reason: str | None = None
+) -> None:
+    if retried:
+        _INSPECTION_STATS["retried"] = int(_INSPECTION_STATS["retried"]) + 1
+    if succeeded:
+        _INSPECTION_STATS["succeeded"] = int(_INSPECTION_STATS["succeeded"]) + 1
+        if retried:
+            _INSPECTION_STATS["retry_succeeded"] = int(_INSPECTION_STATS["retry_succeeded"]) + 1
+        return
+    _INSPECTION_STATS["failed"] = int(_INSPECTION_STATS["failed"]) + 1
+    _INSPECTION_STATS["fail_open"] = int(_INSPECTION_STATS["fail_open"]) + 1
+    if fail_open_reason:
+        by_reason: dict[str, int] = _INSPECTION_STATS["fail_open_by_reason"]
+        by_reason[fail_open_reason] = int(by_reason.get(fail_open_reason, 0)) + 1
+
+
+def _is_inspection_timeout_error(exc: BaseException) -> bool:
+    """検査呼び出し例外がタイムアウト系（TimeoutError / SocketTimeoutError 等）か判定する。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        if "timeout" in type(cur).__name__.lower() or "sockettimeouterror" in str(cur).lower():
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _classify_inspection_failure_reason(exc: BaseException | None) -> str:
+    """意味検査失敗時の理由種別（timeout / schema_error / error / invalid_response）を返す。"""
+    if exc is None:
+        return "invalid_response"
+    if _is_inspection_timeout_error(exc):
+        return "timeout"
+    cls_name = type(exc).__name__.lower()
+    if isinstance(exc, (json.JSONDecodeError, ValueError, KeyError, TypeError)) or "json" in cls_name or "schema" in cls_name:
+        return "schema_error"
+    return "error"
+
+
+def _default_fail_open_result() -> dict[str, bool]:
+    return {
+        "reasserts_denied": False,
+        "subject_swap": False,
+        "contradicts_latest_user": False,
+        "actor_mismatch": False,
+        "self_contradiction": False,
+        "incoherent": False,
+        "self_projection": False,
+        "premise_flip": False,
+        "addressee_self_insertion": False,
+        "target_claim_mismatch": False,
+        "overliteral_reading": False,
+        "ungrounded_image_text": False,
+        "ok": True,
+    }
+
+
+def _record_fail_open(
+    *,
+    reason: str,
+    attempts: int,
+    retried: bool,
+    err: BaseException | None = None,
+    detail: str | None = None,
+) -> dict[str, bool]:
+    if err is not None:
+        log.warning(
+            "[SEMANTIC_GUARD] inspection unavailable (fail-open) reason=%s attempts=%d err=%r",
+            reason,
+            attempts,
+            err,
+        )
+    else:
+        log.warning(
+            "[SEMANTIC_GUARD] inspection unavailable (fail-open) reason=%s attempts=%d detail=%r",
+            reason,
+            attempts,
+            detail,
+        )
+    _record_inspection_outcome(succeeded=False, retried=retried, fail_open_reason=reason)
+    return _default_fail_open_result()
+
+
+async def _call_inspection_llm_with_retry(
+    llm_caller_fn: Callable[[str], Awaitable[Any]],
+    prompt: str,
+) -> tuple[bool, Any, Exception | None, int, bool]:
+    """意味検査 LLM を呼び出し、タイムアウト時のみ設定に応じて1回再試行する。"""
+    retry_enabled = cfg_bool("SEMANTIC_GUARD_INSPECTION_RETRY", True)
+    max_attempts = 2 if retry_enabled else 1
+    attempts = 0
+    retried = False
+    last_exc: Exception | None = None
+    while attempts < max_attempts:
+        attempts += 1
+        try:
+            res = await llm_caller_fn(prompt)
+            return True, res, None, attempts, retried
+        except Exception as e:
+            last_exc = e
+            if retry_enabled and attempts < max_attempts and _is_inspection_timeout_error(e):
+                retried = True
+                log.info(
+                    "[SEMANTIC_GUARD] inspection timed out on attempt=%d; retrying once: %r",
+                    attempts,
+                    e,
+                )
+                continue
+            log.warning("[SEMANTIC_GUARD] inspection failed (fallback ok=True): %r", e)
+            break
+    return False, None, last_exc, attempts, retried
+
+
 async def inspect_reply_semantics(
     *,
     llm_caller_fn: Callable[[str], Awaitable[Any]],
@@ -717,8 +867,18 @@ async def inspect_reply_semantics(
             "当てはまらなければ無視し、注意点にない違反を新たに作らないこと。"
         )
     prompt = "\n".join(prompt_parts)
+    call_succeeded, res, last_exc, attempts, retried = await _call_inspection_llm_with_retry(
+        llm_caller_fn,
+        prompt,
+    )
+    if not call_succeeded:
+        return _record_fail_open(
+            reason=_classify_inspection_failure_reason(last_exc),
+            attempts=attempts,
+            retried=retried,
+            err=last_exc,
+        )
     try:
-        res = await llm_caller_fn(prompt)
         if isinstance(res, str):
             clean_res = res.strip()
             if "```json" in clean_res:
@@ -772,6 +932,7 @@ async def inspect_reply_semantics(
                 or overliteral_reading
                 or ungrounded_image_text
             )
+            _record_inspection_outcome(succeeded=True, retried=retried)
             return {
                 "reasserts_denied": reasserts,
                 "subject_swap": subject_swap,
@@ -789,18 +950,15 @@ async def inspect_reply_semantics(
             }
     except Exception as e:
         log.warning("[SEMANTIC_GUARD] inspection failed (fallback ok=True): %r", e)
-    return {
-        "reasserts_denied": False,
-        "subject_swap": False,
-        "contradicts_latest_user": False,
-        "actor_mismatch": False,
-        "self_contradiction": False,
-        "incoherent": False,
-        "self_projection": False,
-        "premise_flip": False,
-        "addressee_self_insertion": False,
-        "target_claim_mismatch": False,
-        "overliteral_reading": False,
-        "ungrounded_image_text": False,
-        "ok": True,
-    }
+        return _record_fail_open(
+            reason=_classify_inspection_failure_reason(e),
+            attempts=attempts,
+            retried=retried,
+            err=e,
+        )
+    return _record_fail_open(
+        reason="invalid_response",
+        attempts=attempts,
+        retried=retried,
+        detail=type(res).__name__,
+    )

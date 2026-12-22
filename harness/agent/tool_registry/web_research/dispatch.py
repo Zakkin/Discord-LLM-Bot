@@ -23,8 +23,12 @@ from urllib.parse import quote_plus
 
 from ollama_bot.common.config_helpers import cfg, cfg_bool, cfg_float, cfg_int
 from ollama_bot.common.http_session import get_shared_http_session
-from lib.text_utils import extract_urls
-from harness.agent.tool_registry.mcp.fact_check import build_link_summaries_from_text
+from lib.text_utils import extract_urls, normalize_x_proxy_url
+from harness.agent.tool_registry.mcp.fact_check import (
+    _extract_twitter_status_id,
+    _fetch_twitter_status_context,
+    build_link_summaries_from_text,
+)
 from ollama_bot.common.ollama_helpers import call_ollama_json, truncate_text
 from .config import (
     ResearchDispatchMode,
@@ -36,6 +40,7 @@ from .config import (
     _DEFAULT_WEB_RESEARCH_SUMMARY_NUM_PREDICT,
     _DEFAULT_X_TIMELINE_HARD_LIMIT,
     _NO_RESULTS_TEXT,
+    _safe_browser_content_char_limit,
     _safe_browser_page_limit,
     _safe_result_limit,
     _safe_x_timeline_limit,
@@ -52,6 +57,7 @@ from .helpers import (
     _query_terms,
     _remember_known_term,
     _remember_known_terms_from_text,
+    _select_relevant_excerpt,
     detect_reply_research_rules,
     extract_core_noun_for_query_refinement,
     extract_explicit_research_term,
@@ -214,6 +220,54 @@ async def _search_web_entries_with_mcp(query: str, *, max_results: int) -> list[
     return _extract_search_entries_from_tool_result(result, max_results=max_results)
 
 
+async def _read_x_status_via_syndication(
+    url: str,
+    *,
+    source: dict[str, Any] | None = None,
+    query: str | list[str] = "",
+) -> dict[str, Any] | None:
+    """X ステータス URL であれば syndication 経由で本文を取得しブラウザ読み形式で返す（§244）。"""
+    normalized_url = normalize_x_proxy_url(str(url or "").strip())
+    if not normalized_url or not normalized_url.lower().startswith(("http://", "https://")):
+        return None
+    if not _extract_twitter_status_id(normalized_url):
+        return None
+
+    timeout_sec = float(cfg("OLLAMA_MEDIA_FETCH_TIMEOUT_SEC", 5.0) or 5.0)
+    try:
+        status_ctx = await _fetch_twitter_status_context(normalized_url, timeout_sec=timeout_sec)
+    except Exception as e:
+        log.debug("[web_research] x status syndication failed url=%s err=%r", normalized_url, e)
+        return None
+
+    if not isinstance(status_ctx, dict):
+        return None
+
+    tweet_text = _compact_whitespace(str(status_ctx.get("tweet_text") or ""))
+    if not tweet_text:
+        return None
+
+    content_limit = _safe_browser_content_char_limit(cfg("WEB_RESEARCH_BROWSER_MAX_CONTENT_CHARS", 1600))
+    content_text = truncate_text(tweet_text, content_limit * 3)
+    target_query: str | list[str] = query if query else normalized_url
+    content_excerpt = _select_relevant_excerpt(
+        content_text,
+        target_query,
+        max_chars=content_limit,
+    ) or truncate_text(content_text, content_limit)
+
+    log.info("[web_research] x status via syndication: url=%s", normalized_url)
+    return _build_source(
+        source_type="browser",
+        title=str((source or {}).get("title") or "X投稿").strip(),
+        url=normalized_url,
+        snippet=str((source or {}).get("snippet") or "").strip(),
+        content_text=content_text,
+        content_excerpt=content_excerpt,
+        used_in_answer=True,
+    )
+
+
 async def _read_url_with_browser(
     client: MCPChromeHTTPClient,
     url: str,
@@ -221,6 +275,16 @@ async def _read_url_with_browser(
     source: dict[str, Any] | None = None,
     query: str | list[str] = "",
 ) -> dict[str, Any]:
+    target_url = normalize_x_proxy_url(str(url or "").strip()) or url
+    syndication_source = await _read_x_status_via_syndication(
+        target_url,
+        source=source,
+        query=query,
+    )
+    if syndication_source is not None:
+        return syndication_source
+
+    url = target_url
     if not await _is_safe_public_browser_url_resolved(url):
         raise RuntimeError(f"Blocked unsafe browser target URL: {url}")
 
@@ -821,8 +885,10 @@ async def _search_web_entries_http(query: str, *, max_results: int) -> list[dict
 async def search_web_entries_unified(query: str, *, max_results: int = 3) -> list[dict[str, str]]:
     """外部モジュール向けの統合Web検索公開関数。
 
-    Chrome MCP（最優先）-> HTTP直接検索（フォールバック: DDG Lite POST -> DDG HTML -> Bing -> Google）の
-    多重防御チェーンにより BotブロックやCAPTCHAを回避しながら堅牢にWeb検索エントリを取得する。
+    Chrome MCP 検索を本線として Web 検索エントリを取得する。
+    第2段の HTTP 直接検索フォールバック（DDG Lite POST -> DDG HTML -> Bing -> Google）は
+    config キー ``WEB_RESEARCH_HTTP_SEARCH_FALLBACK_ENABLED``（既定 ``False``）でゲートされており、
+    ``True`` を明示有効化した場合にのみ実行される。
     """
     clean_query = str(query or "").strip()
     if not clean_query:
@@ -841,7 +907,11 @@ async def search_web_entries_unified(query: str, *, max_results: int = 3) -> lis
     except Exception as e:
         log.warning("[search_web_entries_unified] Chrome MCP search failed query=%r: %s", clean_query, e)
 
-    # 2. HTTP直接検索フォールバック（DDG Lite POST -> Google / DDG HTML）
+    # 2. HTTP直接検索フォールバック（DDG Lite POST -> DDG HTML -> Bing -> Google、config ゲートで既定無効）
+    if not cfg_bool("WEB_RESEARCH_HTTP_SEARCH_FALLBACK_ENABLED", False):
+        log.info("[search_web_entries_unified] HTTP fallback disabled by config query=%r", clean_query)
+        return []
+
     try:
         entries = await _search_web_entries_http(clean_query, max_results=limit)
         if entries:
@@ -1015,6 +1085,7 @@ async def _browser_read_url_dispatch(user_text: str, context: str) -> dict[str, 
     combined = "\n".join(part for part in (str(user_text or "").strip(), str(context or "").strip()) if part).strip()
     user_urls = extract_urls(user_text)
     urls = user_urls or extract_urls(combined)
+    urls = list(dict.fromkeys(normalize_x_proxy_url(u) for u in urls))
     fallback_text = str(user_text or "").strip() if user_urls else combined
     fallback_query = _choose_query(user_text, context)
     if not urls:

@@ -75,7 +75,7 @@ HABIT_PROFILE_SCHEMA: dict[str, Any] = {
             "description": "対象ユーザーのサーバーニックネーム（例: 『〇〇』さん）またはユーザーIDを主語として記述した分析理由。抽象的な『ユーザー』単体は禁止",
         },
     },
-    "required": ["should_update", "tone_casual", "response_detail", "search_preference", "joke_receptivity", "confidence", "reason"],
+    "required": ["tone_casual", "response_detail", "search_preference", "joke_receptivity", "confidence", "reason"],
     "additionalProperties": False,
 }
 
@@ -374,7 +374,12 @@ async def update_user_habit_profile(
             log.exception("update_user_habit_profile: call_ollama_json failed")
         return None
 
-    if not isinstance(result, dict) or not bool(result.get("should_update")):
+    if not isinstance(result, dict):
+        return None
+    if "should_update" not in result or result.get("should_update") is None:
+        log.info("[memory] schema gate defaulted: key=%s default=False", "should_update")
+        return None
+    if not bool(result.get("should_update")):
         return None
 
     raw_reason = str(result.get("reason") or "").strip()

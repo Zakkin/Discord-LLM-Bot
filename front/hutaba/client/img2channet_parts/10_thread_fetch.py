@@ -18,6 +18,13 @@ import aiohttp
 log = logging.getLogger("ollama_bot.chrome_mcp.img2channet")
 
 import ollama_bot.common.vision_caption as _vision_caption
+from lib.dom_extract import (
+    DomElement,
+    element_text,
+    find_all,
+    find_first,
+    parse_html,
+)
 from lib.html_utils import clean_html
 from front.hutaba.utils import _HUTABA_THREAD_URL_PATTERN, _IMG_THREAD_URL_PATTERN, default_browser_headers as _default_headers, normalize_img_thread_url
 from ollama_bot.common.config_helpers import cfg
@@ -29,6 +36,8 @@ from ollama_bot.common.vision_caption import (
 
 _ORIG_DESCRIBE_IMAGE_B64 = describe_image_b64
 _IMG_THREAD_POST_CONTEXT_LIMIT = 10
+_HUTABA_SRC_URL_RE = re.compile(r"^(?:https?://[^/]+)?/b/src/\d+\.\w+$", re.IGNORECASE)
+_HUTABA_THUMB_URL_RE = re.compile(r"^(?:https?://[^/]+)?/b/thumb/\d+s?\.\w+$", re.IGNORECASE)
 
 
 def is_img_thread_url(text: str) -> bool:
@@ -226,13 +235,201 @@ def parse_hutaba_thread_expiration(
     }
 
 
-def parse_img_thread_html(
+def _resolve_hutaba_media_url(raw_src: str, url: str) -> str:
+    if raw_src.startswith("http"):
+        return raw_src
+    m_host = re.match(r"https?://([^/]+)", url)
+    base_host = f"https://{m_host.group(1)}" if m_host else "https://img.2chan.net"
+    return base_host + (raw_src if raw_src.startswith("/") else "/" + raw_src)
+
+
+def _init_img_thread_result(url: str) -> tuple[str, dict[str, Any]]:
+    normalized_url = normalize_img_thread_url(url) or str(url or "").strip()
+    thread_no_match = _HUTABA_THREAD_URL_PATTERN.search(normalized_url)
+    thread_no = thread_no_match.group(2) if thread_no_match else ""
+    result: dict[str, Any] = {
+        "url": normalized_url,
+        "board": "may" if "may.2chan.net" in normalized_url else "img",
+        "thread_no": thread_no,
+        "op_post_no": thread_no,
+        "op_text": "",
+        "op_image_url": "",
+        "op_thumb_url": "",
+        "op_image_caption": "",
+        "replies": [],
+        "early_replies": [],
+        "all_replies": [],
+        "total_reply_count": 0,
+        "fetched_reply_count": 0,
+        "expire_text": "",
+        "remaining_sec": None,
+        "has_old_warning": False,
+        "is_expiring_soon": False,
+        "error": None,
+    }
+    return normalized_url, result
+
+
+def _finalize_img_thread_result(
+    result: dict[str, Any],
+    replies: list[dict[str, Any]],
+    raw_html: str,
+    max_replies: int,
+) -> dict[str, Any]:
+    result["total_reply_count"] = len(replies)
+    result["all_replies"] = list(replies)
+    if max_replies > 0 and len(replies) > max_replies:
+        cutoff = len(replies) - max_replies
+        result["early_replies"] = replies[: min(30, cutoff)]
+        result["replies"] = replies[-max_replies:]
+    else:
+        result["early_replies"] = []
+        result["replies"] = list(replies)
+    result["fetched_reply_count"] = len(result["replies"])
+
+    exp_info = parse_hutaba_thread_expiration(raw_html)
+    result["expire_text"] = exp_info["expire_text"]
+    result["remaining_sec"] = exp_info["remaining_sec"]
+    result["has_old_warning"] = exp_info["has_old_warning"]
+    result["is_expiring_soon"] = exp_info["is_expiring_soon"]
+    return result
+
+
+def _extract_op_image_urls_dom(root: DomElement, url: str) -> tuple[str, str]:
+    for a_el in find_all(root, tag="a", attr="href"):
+        href = a_el.attrs.get("href", "").strip()
+        if not _HUTABA_SRC_URL_RE.match(href):
+            continue
+        for img_el in find_all(a_el, tag="img", attr="src"):
+            src = img_el.attrs.get("src", "").strip()
+            if _HUTABA_THUMB_URL_RE.match(src):
+                return (
+                    _resolve_hutaba_media_url(href, url),
+                    _resolve_hutaba_media_url(src, url),
+                )
+
+    seen_src_href = ""
+    for el in find_all(root):
+        if not seen_src_href and el.tag == "a":
+            href = el.attrs.get("href", "").strip()
+            if _HUTABA_SRC_URL_RE.match(href):
+                seen_src_href = href
+        elif seen_src_href and el.tag == "img":
+            src = el.attrs.get("src", "").strip()
+            if _HUTABA_THUMB_URL_RE.match(src):
+                return (
+                    _resolve_hutaba_media_url(seen_src_href, url),
+                    _resolve_hutaba_media_url(src, url),
+                )
+
+    for img_el in find_all(root, tag="img", attr="src"):
+        src = img_el.attrs.get("src", "").strip()
+        if _HUTABA_THUMB_URL_RE.match(src):
+            return ("", _resolve_hutaba_media_url(src, url))
+
+    return ("", "")
+
+
+def _extract_reply_item_dom(td: DomElement) -> dict[str, Any] | None:
+    reply_no = 0
+    for rsc_el in find_all(td, tag="span", class_any=("rsc",)):
+        rsc_text = element_text(rsc_el, br_as_newline=False)
+        if re.fullmatch(r"[0-9]+", rsc_text):
+            reply_no = int(rsc_text)
+            break
+    if not reply_no:
+        for a_el in find_all(td, tag="a", attr="name"):
+            name_val = a_el.attrs.get("name", "")
+            if re.fullmatch(r"[0-9]+", name_val):
+                reply_no = int(name_val)
+                break
+
+    post_no = ""
+    for cno_el in find_all(td, tag="span", class_any=("cno",)):
+        m_post = re.fullmatch(
+            r"\s*No\.([0-9]+)\s*",
+            element_text(cno_el, br_as_newline=False),
+            re.IGNORECASE,
+        )
+        if m_post:
+            post_no = m_post.group(1)
+            break
+
+    soudane = 0
+    for sod_el in find_all(td, tag="a", class_any=("sod",)):
+        m_sod = re.search(r"そうだね[^\d]*([0-9]+)", element_text(sod_el, br_as_newline=False))
+        if m_sod:
+            soudane = int(m_sod.group(1))
+            break
+    if not soudane:
+        m_sod = re.search(r"そうだね[^\d]*([0-9]+)", element_text(td, br_as_newline=False))
+        if m_sod:
+            soudane = int(m_sod.group(1))
+
+    bq_el = find_first(td, tag="blockquote")
+    reply_text = element_text(bq_el, br_as_newline=True) if bq_el is not None else ""
+    if not (reply_text and reply_no):
+        return None
+    return {
+        "number": reply_no,
+        "post_no": post_no,
+        "text": reply_text,
+        "soudane": soudane,
+    }
+
+
+def _parse_img_thread_html_dom(
     url: str,
     html_text: str,
     *,
     max_replies: int = 30,
 ) -> dict[str, Any]:
-    """ふたば IMG のスレHTMLを OP・レス一覧へ変換する。"""
+    """lib.dom_extract を用いてふたばスレ HTML を OP・レス一覧へ変換する。"""
+    normalized_url, result = _init_img_thread_result(url)
+    raw_html = str(html_text or "")
+    root = parse_html(raw_html)
+    if root is None:
+        return result
+
+    thre = find_first(root, tag="div", class_any=("thre",))
+
+    op_bq = find_first(thre, tag="blockquote") if thre is not None else None
+    if op_bq is None:
+        op_bq = find_first(root, tag="blockquote")
+    if op_bq is not None:
+        result["op_text"] = element_text(op_bq, br_as_newline=True)
+
+    if thre is not None:
+        for cno_el in find_all(thre, tag="span", class_any=("cno",)):
+            op_no_match = re.fullmatch(
+                r"\s*No\.([0-9]+)\s*",
+                element_text(cno_el, br_as_newline=False),
+                re.IGNORECASE,
+            )
+            if op_no_match:
+                result["op_post_no"] = op_no_match.group(1)
+                break
+
+    op_image_url, op_thumb_url = _extract_op_image_urls_dom(root, normalized_url)
+    result["op_image_url"] = op_image_url
+    result["op_thumb_url"] = op_thumb_url
+
+    replies: list[dict[str, Any]] = []
+    for td in find_all(root, tag="td", class_any=("rtd",)):
+        item = _extract_reply_item_dom(td)
+        if item is not None:
+            replies.append(item)
+
+    return _finalize_img_thread_result(result, replies, raw_html, max_replies)
+
+
+def _parse_img_thread_html_regex(
+    url: str,
+    html_text: str,
+    *,
+    max_replies: int = 30,
+) -> dict[str, Any]:
+    """ふたば IMG のスレHTMLを正規表現で OP・レス一覧へ変換する（フォールバック用）。"""
     url = normalize_img_thread_url(url) or str(url or "").strip()
     thread_no_match = _HUTABA_THREAD_URL_PATTERN.search(url)
     thread_no = thread_no_match.group(2) if thread_no_match else ""
@@ -370,6 +567,26 @@ def parse_img_thread_html(
     result["has_old_warning"] = exp_info["has_old_warning"]
     result["is_expiring_soon"] = exp_info["is_expiring_soon"]
     return result
+
+
+def parse_img_thread_html(
+    url: str,
+    html_text: str,
+    *,
+    max_replies: int = 30,
+) -> dict[str, Any]:
+    """ふたば IMG のスレHTMLを OP・レス一覧へ変換する（DOM 優先、空転時のみ正規表現へフォールバック）。"""
+    url = normalize_img_thread_url(url) or str(url or "").strip()
+    raw_html = str(html_text or "")
+    dom_result = _parse_img_thread_html_dom(url, raw_html, max_replies=max_replies)
+    if (
+        raw_html.strip()
+        and not dom_result["op_text"]
+        and dom_result["total_reply_count"] == 0
+    ):
+        log.warning("[hutaba] thread parse fell back to regex parser: url=%s", url)
+        return _parse_img_thread_html_regex(url, raw_html, max_replies=max_replies)
+    return dom_result
 
 
 async def fetch_img_thread(
